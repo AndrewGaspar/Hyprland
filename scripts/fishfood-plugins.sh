@@ -29,7 +29,9 @@
 #   HYPXRLAND_FISHFOOD          the fishfood worktree (default ~/code/hypxrland); built in ./build
 #   HYPXRLAND_FISHFOOD_JOBS     build parallelism (default 8)
 #   HYPXR_PKGS_DIR              the hypxr-pkgs clone (default ~/code/hypxr-pkgs)
-#   HYPXR_PKGS_REF              the ref whose PKGBUILDs pin the plugins (default origin/master)
+#   HYPXR_PKGS_REF              the ref whose PKGBUILDs pin the plugins (default hypxr-0.56-final:
+#                               this branch is Hyprland 0.56; hypxr-pkgs master moved to the 0.57
+#                               wave, whose plugin pins do not build against 0.56)
 #   HYPXRLAND_FISHFOOD_PLUGIN_SRC  tarball cache (default ~/.cache/hypxrland-worktrees/fishfood-plugins-src)
 # The deploy directory is NOT an option here: it is read from the build's CMakeCache.txt, so it is
 # always the one the binary looks in. Choose it at configure time (HYPXRLAND_FISHFOOD_PLUGIN_DIR in
@@ -44,7 +46,7 @@ WORKTREE=${HYPXRLAND_FISHFOOD:-$HOME/code/hypxrland}
 BUILD=$WORKTREE/build
 JOBS=${HYPXRLAND_FISHFOOD_JOBS:-8} # this box has frozen twice under heavier parallelism
 PKGS_DIR=${HYPXR_PKGS_DIR:-$HOME/code/hypxr-pkgs}
-PKGS_REF=${HYPXR_PKGS_REF:-origin/master}
+PKGS_REF=${HYPXR_PKGS_REF:-hypxr-0.56-final}
 SRC_CACHE=${HYPXRLAND_FISHFOOD_PLUGIN_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/hypxrland-worktrees/fishfood-plugins-src}
 LOCK=/tmp/hypxrland-build.lock
 SDK=$BUILD/plugin-sdk     # mirrors the hypxrland-headers package: include/hyprland + pkgconfig
