@@ -115,6 +115,20 @@ surface.
 - The rebase itself: `--rebase-merges`, rerere disabled for the run, and re-apply evil merges by hand
   (record each one); compare the stereo/depth renderer against the pre-rebase tip by semantics, not by
   text.
+- A point-release rebase (0.57.0 → 0.57.2, branch `hypxrland-0.57.2`) has a cheaper check: for every
+  original commit C the rebased tree must equal `git merge-tree --merge-base=<old tag> C <new tag>`
+  with the few known fork-vs-upstream hunks resolved by fixed rules. Resolving every rebase stop
+  (the two conflicted merges `2d1c73b48` and `57e367b15` included) to that tree also restores the
+  evil-merge content, and checking all 497 commits against it proved nothing was lost. 0.57.2 had
+  three such hunks: `Monitor.cpp` (upstream's `setMaxBpc` next to the stereo pack adoption),
+  `LayerSurface.cpp` (`isHiddenByFullscreen` next to `updateDepth()`), `Renderer.cpp` (the debug
+  overlay's `frameData` next to the depth repaint crutch).
+- 0.57.2 vs 0.57.0 build deps: sdbus-c++ is gone (upstream cce85dc11 stopped acquiring realtime
+  scheduling; `NO_RTKIT` only prints that it is obsolete). Upstream now calls `setMaxBpc()` itself
+  (253924bb3) while still declaring aquamarine ≥ 0.15.0; our `HYPRLAND_AQUAMARINE_HAS_MAX_BPC` guard
+  keeps a 0.15 build compiling. The tree builds on both the Omarchy 4.6 stack (aquamarine 0.16.0,
+  hyprutils 0.14.4, hyprgraphics 0.7.0, hyprcursor 0.1.14) and the older 0.15.1/0.14.2/0.5.1/0.1.13
+  one.
 
 ## 6. Tests
 
