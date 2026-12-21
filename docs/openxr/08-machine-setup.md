@@ -468,6 +468,16 @@ force-pushed) whenever `master` moves.
 For the everyday case — the compositor is only a few commits behind and nothing was rewritten —
 `scripts/fishfood.sh update` is still faster and still correct.
 
+**Which line fishfood tracks.** On this branch both scripts default the fishfood track
+(`HYPXRLAND_FISHFOOD_TRACK`) to `hypxrland-0.57.2`, the Hyprland 0.57 line. It is a *rebase* of the
+0.56 `hypxrland` history, so moving an existing fishfood worktree across is not a fast-forward:
+`fishfood.sh update` refuses and points at `fishfood.sh retrack`, which hard-resets `fishfood` onto
+the track, deletes the stale build tree (rule 5) and rebuilds the compositor and its plugins. Unlike
+this script's compositor component, `retrack` refuses when `fishfood` holds commits that neither
+the track nor any other local or remote branch has. Run the copy inside the fishfood worktree,
+`~/code/hypxrland/scripts/fishfood.sh`: a checkout of another line carries that line's track and
+plugin pins (the plugin build itself always uses the worktree's own `fishfood-plugins.sh`).
+
 ---
 
 ## 4. Verification checklist

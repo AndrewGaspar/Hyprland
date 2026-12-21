@@ -234,7 +234,8 @@ CODE="${HYPXR_CODE_DIR:-$HOME/code}"
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)          # this Hyprland checkout
 FISHFOOD="${HYPXRLAND_FISHFOOD:-$CODE/hypxrland}"
 FISHFOOD_BRANCH="${HYPXRLAND_FISHFOOD_BRANCH:-fishfood}"
-FISHFOOD_TRACK="${HYPXRLAND_FISHFOOD_TRACK:-hypxrland}"
+# the Hyprland 0.57 line; must agree with scripts/fishfood.sh (it resets fishfood onto this)
+FISHFOOD_TRACK="${HYPXRLAND_FISHFOOD_TRACK:-hypxrland-0.57.2}"
 # compiled into the fishfood binary as HYPXR_PLUGIN_DIR; must agree with scripts/fishfood.sh
 FISHFOOD_PLUGIN_DIR="${HYPXRLAND_FISHFOOD_PLUGIN_DIR:-$FISHFOOD/build/plugins}"
 WIVRN_TAG="${HYPXR_WIVRN_TAG:-26.6.2}"

@@ -56,7 +56,7 @@ WORK=$BUILD/plugin-build  # per-plugin source trees (fresh every run) and build 
 # silently and a build-step change warns. After reviewing a change, `fingerprints` prints the new
 # values.
 PLUGINS=(
-    "hyprshare                         hyprshare/hyprshare.so                   e6954c400c561dfc"
+    "hyprshare                         hyprshare/hyprshare.so                   5d41960112c29cbe"
     "omarchy-hyprland-titlebars-hypxr  omarchy-hyprland-titlebars/titlebars.so  cbfe2a22f4b57b08"
 )
 
@@ -200,12 +200,13 @@ check_hash() {
 
 # pkgbuilds/hyprshare/PKGBUILD
 build_hyprshare() {
-    local src=$1 commit=$2 version
+    local src=$1 commit=$2 version target
     cd "$src" || return 1
-    # prepare(): the Makefile hardcodes the compositor's HYPRLAND_VERSION define; it must match the
-    # headers, or this HypXRland release needs a new hyprshare
+    # prepare(): the Makefile takes the compositor's HYPRLAND_VERSION define from HypXRland's
+    # hyprland.pc; make sure it resolves to the headers' version
     version=$(PKG_CONFIG_PATH=$SDK/pkgconfig pkg-config --modversion hyprland)
-    grep -Fq "'-DHYPRLAND_VERSION=\"$version\"'" Makefile || { echo "hyprshare's Makefile does not target Hyprland $version" >&2; return 1; }
+    target=$(make -s HYPRLAND_PC_DIR="$SDK/pkgconfig" print-hyprland-version) || return 1
+    [[ -n $version && $target == "$version" ]] || { echo "hyprshare's Makefile targets Hyprland '$target', the headers are '$version'" >&2; return 1; }
     # build(): include paths from HypXRland's pkg-config file; glaze is not reached through any
     # installed header
     flock -w 7200 "$LOCK" make -j"$JOBS" HYPRLAND_PC_DIR="$SDK/pkgconfig" GLAZE_INCLUDE= || return 1

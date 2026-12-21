@@ -8,9 +8,18 @@
 # config and layers the openxr bits; 0.57+ reads Lua configs only).
 #
 #   fishfood.sh setup        one-time: create worktree + build + emit session file
-#   fishfood.sh update       fast-forward fishfood -> hypxrland tip and rebuild
+#   fishfood.sh update       fast-forward fishfood -> the track branch tip and rebuild
+#   fishfood.sh retrack      move fishfood onto a REWRITTEN track (a rebase onto a new upstream
+#                            tag): hard reset, drop the stale build tree, rebuild. Refuses when
+#                            fishfood has commits of its own that no other branch holds.
 #   fishfood.sh plugins      rebuild only the plugins against the current build
 #   fishfood.sh gen-session  (re)generate the .desktop file + print install cmd
+#
+# The track is hypxrland-0.57.2 on this branch (HYPXRLAND_FISHFOOD_TRACK overrides it): the
+# Hyprland 0.57 line, which is a rebase of the 0.56 `hypxrland` history, not a descendant of it.
+# Run the copy of this script inside the fishfood worktree (~/code/hypxrland/scripts/fishfood.sh),
+# so the script and the tree it builds come from the same line; the plugin build always uses the
+# worktree's own fishfood-plugins.sh and its plugin pins, whichever copy of this script runs.
 #
 # setup and update also rebuild the plugins the packages ship (hyprshare, Omarchy's titlebars)
 # against this build, into $HYPXRLAND_FISHFOOD_PLUGIN_DIR (default <build>/plugins), which the
@@ -34,7 +43,7 @@ set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORKTREE=${HYPXRLAND_FISHFOOD:-$HOME/code/hypxrland}
 BRANCH=${HYPXRLAND_FISHFOOD_BRANCH:-fishfood}
-TRACK=${HYPXRLAND_FISHFOOD_TRACK:-hypxrland}
+TRACK=${HYPXRLAND_FISHFOOD_TRACK:-hypxrland-0.57.2}
 CONF=${HYPXRLAND_FISHFOOD_CONF:-$HOME/.config/hypr/hyprland-xr.lua}
 BUILD=$WORKTREE/build
 DESKTOP_OUT=${XDG_DATA_HOME:-$HOME/.local/share}/hypxrland/omarchy-xr-fishfood.desktop
@@ -73,14 +82,16 @@ build() {
 
 # The plugins: built after the compositor, against its headers. Never fails the caller: the
 # compositor update already succeeded, and a plugin that cannot be built just stays broken (loudly).
+# The WORKTREE's copy of fishfood-plugins.sh, not this script's: the plugin pins (HYPXR_PKGS_REF)
+# belong to the Hyprland line being built, and this script may be another line's copy.
 build_plugins() {
     if HYPXRLAND_FISHFOOD="$WORKTREE" HYPXRLAND_FISHFOOD_JOBS="$JOBS" \
-        "$REPO/scripts/fishfood-plugins.sh" build; then
+        "$WORKTREE/scripts/fishfood-plugins.sh" build; then
         return 0
     fi
     PLUGINS_FAILED=1
     echo "WARNING: plugin build FAILED (output above). The compositor is fine; the failed plugins" >&2
-    echo "         will not load in the fishfood session. Retry with: $REPO/scripts/fishfood.sh plugins" >&2
+    echo "         will not load in the fishfood session. Retry with: $WORKTREE/scripts/fishfood.sh plugins" >&2
 }
 
 plugins_summary() {
@@ -88,7 +99,7 @@ plugins_summary() {
     echo >&2
     echo "WARNING: the compositor was rebuilt but NOT every plugin was: the fishfood session will run" >&2
     echo "         without them (\"Version mismatch\"). See the plugin output above, then run:" >&2
-    echo "           $REPO/scripts/fishfood.sh plugins" >&2
+    echo "           $WORKTREE/scripts/fishfood.sh plugins" >&2
 }
 
 # The XReal runtime (monado-service + libopenxr_monado.so) lives in this worktree's
@@ -102,6 +113,56 @@ build_monado_xreal() {
         flock -w 7200 /tmp/hypxrland-build.lock \
             env HYPXRLAND_BUILD_JOBS="$JOBS" "$WORKTREE/scripts/build-monado.sh" --xreal
     fi
+}
+
+sync_submodules() {
+    # sync BEFORE update: submodule remotes keep whatever URL they were cloned with, so a
+    # .gitmodules URL change (e.g. monado -> the AndrewGaspar fork carrying our commits) never
+    # reaches an existing checkout without it -> "fatal: not our ref <sha>" on fetch.
+    git -C "$WORKTREE" submodule sync --recursive
+    git -C "$WORKTREE" submodule update --init
+}
+
+# Move fishfood onto $TRACK when that is not a fast-forward: the track was rebased onto a new
+# upstream tag (0.56 -> 0.57.2), so `update`'s merge --ff-only refuses. Same treatment as
+# hypxr-setup.sh's compositor component (hard reset + stale build tree removal), plus a guard it
+# lacks: fishfood's own commits are never thrown away. Anything reachable from another branch
+# (local or remote) or the new track is safe to leave behind; anything else stops the retrack.
+retrack() {
+    local target old cur own
+    if ! target=$(git -C "$WORKTREE" rev-parse --verify -q "$TRACK^{commit}"); then
+        echo "ERROR: cannot resolve the track $TRACK in $WORKTREE" >&2
+        exit 1
+    fi
+    cur=$(git -C "$WORKTREE" symbolic-ref --short -q HEAD || true)
+    if [[ $cur != "$BRANCH" ]]; then
+        echo "ERROR: $WORKTREE is on '${cur:-a detached HEAD}', not $BRANCH; refusing to reset it" >&2
+        exit 1
+    fi
+    if [[ -n $(git -C "$WORKTREE" status --porcelain --untracked-files=no) ]]; then
+        echo "ERROR: $WORKTREE has uncommitted changes; commit or stash them, then re-run" >&2
+        exit 1
+    fi
+    old=$(git -C "$WORKTREE" rev-parse HEAD)
+    if [[ $old == "$target" ]]; then
+        echo "==> $BRANCH is already at $TRACK ($(git -C "$WORKTREE" rev-parse --short HEAD))"
+        return 0
+    fi
+    own=$(git -C "$WORKTREE" rev-list "$old" --not "$target" --exclude="$BRANCH" --branches --remotes)
+    if [[ -n $own ]]; then
+        echo "ERROR: $BRANCH has $(wc -l <<<"$own") commit(s) that neither $TRACK nor any other branch holds:" >&2
+        git -C "$WORKTREE" log --oneline --no-walk $own | head -20 >&2
+        echo "       Refusing to reset it. Keep them on a branch (git -C $WORKTREE branch $BRANCH-save-$(git -C "$WORKTREE" rev-parse --short HEAD))," >&2
+        echo "       carry them onto $TRACK if they are still wanted, then re-run." >&2
+        exit 1
+    fi
+    git -C "$WORKTREE" reset --hard "$target"
+    echo "==> $BRANCH moved $(git -C "$WORKTREE" rev-parse --short "$old") -> $(git -C "$WORKTREE" rev-parse --short HEAD) ($TRACK)"
+    # A build tree that survived a history swap fails late and confusingly (ninja rules for files
+    # that no longer exist, cached sonames of since-bumped libraries); ccache keeps the rebuild
+    # cheap. Its plugins dir goes with it: those plugins only matched the old binary.
+    rm -rf -- "$BUILD"
+    echo "==> removed the stale build tree $BUILD"
 }
 
 gen_session() {
@@ -129,10 +190,10 @@ fi
 if [ -n "\$missing" ]; then
     log=\$HOME/.local/state/hypxrland/launch-failure.log
     mkdir -p "\$(dirname "\$log")"
-    { echo "=== \$(date -Is) fishfood binary cannot load:"; echo "\$missing"; echo "fix: $REPO/scripts/fishfood.sh update"; } >>"\$log"
+    { echo "=== \$(date -Is) fishfood binary cannot load:"; echo "\$missing"; echo "fix: $WORKTREE/scripts/fishfood.sh update"; } >>"\$log"
     ( for _ in 1 2 3 4 5 6; do sleep 10; notify-send -u critical -t 0 "HypXRland fishfood build is broken" \\
         "\$(echo "\$missing" | head -3)
-Started the STOCK session instead. Fix: $REPO/scripts/fishfood.sh update  (log: \$log)" && break; done ) &
+Started the STOCK session instead. Fix: $WORKTREE/scripts/fishfood.sh update  (log: \$log)" && break; done ) &
     exec uwsm start -e -D Hyprland -- /usr/bin/Hyprland
 fi
 export PATH="$BUILD/bin:\$PATH"
@@ -174,12 +235,21 @@ case ${1:-} in
         plugins_summary
         ;;
     update)
-        git -C "$WORKTREE" merge --ff-only "$TRACK"
-        # sync BEFORE update: submodule remotes keep whatever URL they were cloned with, so a
-        # .gitmodules URL change (e.g. monado -> the AndrewGaspar fork carrying our commits) never
-        # reaches an existing checkout without it -> "fatal: not our ref <sha>" on fetch.
-        git -C "$WORKTREE" submodule sync --recursive
-        git -C "$WORKTREE" submodule update --init
+        if ! git -C "$WORKTREE" merge --ff-only "$TRACK"; then
+            echo "ERROR: $BRANCH cannot fast-forward to $TRACK. If $TRACK was rewritten (a rebase onto" >&2
+            echo "       a new upstream tag), move onto it with: $REPO/scripts/fishfood.sh retrack" >&2
+            exit 1
+        fi
+        sync_submodules
+        build
+        build_plugins
+        build_monado_xreal
+        echo "==> done. Log out and pick Omarchy XR (fishfood) again (a running session keeps its old binary image)."
+        plugins_summary
+        ;;
+    retrack)
+        retrack
+        sync_submodules
         build
         build_plugins
         build_monado_xreal
@@ -195,7 +265,7 @@ case ${1:-} in
         gen_session
         ;;
     *)
-        sed -n '2,21p' "${BASH_SOURCE[0]}"
+        sed -n '2,30p' "${BASH_SOURCE[0]}"
         exit 1
         ;;
 esac
