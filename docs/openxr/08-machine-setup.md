@@ -290,6 +290,22 @@ and SDDM lists it next to "Hyprland". On Fedora, omedora *packages* its own sess
 (`hyprland-omedora` owns `/usr/share/wayland-sessions/omedora.desktop`) — this hand-installed file
 sits alongside it and **GDM** lists both.
 
+**Omarchy 4.6 (greetd login).** Omarchy 4.6 replaced SDDM with a greetd login that always runs
+`uwsm start ... hyprland.desktop`, so it never offers a wayland-session entry and the step above
+does nothing there. Instead, `scripts/fishfood.sh gen-session` (and `setup`) also writes
+`~/.local/share/hypxrland/fishfood-session-inner`, and `omarchy-xr-default fishfood` (from the
+`hypxrland-omarchy` package) points the login's `hyprland.desktop` at a launcher that execs it. It
+runs inside the login's uwsm, so it never runs uwsm itself. It checks the fishfood binary (`ldd`,
+then `--version` with a 10s timeout) and that `hyprland-xr.lua` is readable before exporting
+anything. If all is well it exports `HYPXRLAND_SESSION=1`, the build's `bin/` first in `PATH`, and
+the hypxrva `LIBVA_*` variables when that driver is installed, appends their names to
+`UWSM_FINALIZE_VARNAMES`, and execs `start-hyprland --path <build>/Hyprland -- --config <conf>`, so
+start-hyprland's watchdog stays in place. Otherwise it logs to
+`~/.local/state/hypxrland/launch-failure.log`, sends a delayed critical notification, and execs the
+packaged `/usr/lib/hypxrland-omarchy/session-inner`, or stock `start-hyprland` when that is
+missing, with the environment untouched. `scripts/fishfood-session-inner-test.sh` exercises every
+path against stubs without starting a compositor.
+
 **The compositor's plugins.** A Hyprland plugin only loads into the exact compositor build it was
 compiled against: the version check compares the Hyprland commit plus the aquamarine, hyprutils and
 hyprgraphics versions. The packaged plugins (`hyprshare` and `omarchy-hyprland-titlebars-hypxr`,
