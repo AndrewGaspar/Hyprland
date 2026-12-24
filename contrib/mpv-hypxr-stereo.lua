@@ -2,8 +2,16 @@
 --
 -- mpv is the one player on Linux that exposes container stereo metadata as a
 -- property (`video-params/stereo-in`, from Matroska's StereoMode / ISOBMFF st3d
--- via FFmpeg's AVStereo3D). This script observes it and tags mpv's own window,
--- so a *static* rule in your config can turn that into a stereo layout:
+-- via FFmpeg's AVStereo3D). This script observes it and tags mpv's own window
+-- `stereo-<layout>`, so a *static* rule in your config can turn that into a
+-- stereo layout. Lua config (hyprland.lua, Hyprland 0.57+):
+--
+--     for _, layout in ipairs({ "sbs", "hsbs", "tab", "htab" }) do
+--         hl.window_rule({ name = "stereo-tag-" .. layout, stereo = layout .. " always",
+--                          match = { tag = "stereo-" .. layout } })
+--     end
+--
+-- or a classic hyprland.conf:
 --
 --     windowrule = stereo sbs  always, match:tag stereo-sbs
 --     windowrule = stereo hsbs always, match:tag stereo-hsbs
@@ -13,6 +21,18 @@
 -- The route is deliberately generic Hyprland — a window tag and a windowrule,
 -- no OpenXR verb, no `hyprctl openxr` — so it works on any `stereo:` output
 -- with no headset and no runtime. See docs/openxr/05-configuration.md §8.6.
+--
+-- HOW IT TAGS. Under the Lua config provider `hyprctl dispatch X` evaluates
+-- `hl.dispatch(X)`, so the classic `hyprctl dispatch tagwindow +stereo-sbs
+-- pid:N` is a Lua syntax error there — on a stock 0.57, and on a HypXRland
+-- build older than the classic-dispatch translation — and the tag never lands.
+-- So the script speaks both: the first tag it sends is the Lua form
+--
+--     hyprctl dispatch 'hl.dsp.window.tag({ tag = "+stereo-sbs", window = "pid:N" })'
+--
+-- and if the compositor does not answer "ok" it retries the classic form and
+-- sticks with whichever one worked for the rest of the session. A hyprlang
+-- compositor rejects the Lua form as an unknown dispatcher, harmlessly.
 --
 -- It is ADVISORY. Container flags are wrong often enough that the VR-video
 -- community strips them when muxing, so a rule you wrote by hand on class or
@@ -63,9 +83,33 @@ local function layoutFor(stereo, aspect)
     return nil -- mono, unknown, interleaved/anaglyph forms we cannot present
 end
 
-local function tagwindow(arg)
-    mp.command_native({ name = 'subprocess', playback_only = false, capture_stdout = true,
-                        args = { 'hyprctl', 'dispatch', 'tagwindow', arg .. ' ' .. SELF } })
+-- which `hyprctl dispatch` dialect the compositor speaks: 'lua', 'classic', or
+-- nil until the first tag has been answered (see HOW IT TAGS above)
+local dialect = nil
+
+local function dispatch(arg)
+    local r = mp.command_native({ name = 'subprocess', playback_only = false, capture_stdout = true,
+                                  capture_stderr = true, args = { 'hyprctl', 'dispatch', arg } })
+    return (r and r.stdout) or ''
+end
+
+local function accepted(reply)
+    return reply:match('^%s*ok') ~= nil
+end
+
+-- tag is '+stereo-…' or '-stereo-…'. Both values are this script's own constants
+-- (and our pid); %q quotes them as Lua strings all the same.
+local function tagwindow(tag)
+    local reply
+    if dialect ~= 'classic' then
+        reply = dispatch(string.format('hl.dsp.window.tag({ tag = %q, window = %q })', tag, SELF))
+        if accepted(reply) then dialect = 'lua' return end
+    end
+    if dialect ~= 'lua' then
+        reply = dispatch('tagwindow ' .. tag .. ' ' .. SELF)
+        if accepted(reply) then dialect = 'classic' return end
+    end
+    mp.msg.warn(string.format('hyprctl dispatch did not tag %s %s: %s', SELF, tag, reply))
 end
 
 -- mpv's end of §8.6's contract: while a layout is tagged the packed frame must
