@@ -1719,3 +1719,87 @@ TEST_CASE(stereoContentInsideADepthRaisedPane) {
     ASSERT(waitForWindowDepth("0.000"), true);
     EXPECT(waitForMonitorField(STEREO_MON, "stereoComposites", "1"), true);
 }
+
+// The runtime tag channel, end to end under the Lua config: a window tagged `stereo-<layout>`
+// resolves to that layout through the same static rules ~/.config/hypr/hyprland-xr.lua ships
+// (§8.6). Two senders exist in the wild and both must land:
+//   * the Lua form,     `dispatch hl.dsp.window.tag({ tag = ..., window = ... })`
+//   * the CLASSIC form, `dispatch tagwindow +stereo-sbs <selector>` — what mpv-hypxr-stereo.lua
+//     and the game mods (Torchbearer, Alan Wake Remastered) send over socket1. Under Lua it is
+//     a syntax error unless the compositor translates it (src/config/lua/LegacyDispatch.cpp);
+//     it silently did nothing from the Lua switch until that translation existed.
+// The target is never the focused window, so a selector that was dropped on the floor (and the
+// tag applied to whatever has focus) fails the test instead of passing by accident.
+TEST_CASE(stereoTagDispatch) {
+    static constexpr const char* TARGET = "hyprtester-stereo-tag-target";
+    static constexpr const char* OTHER  = "hyprtester-stereo-tag-other";
+    static constexpr std::array  LAYOUTS{"sbs", "hsbs"};
+
+    CScopeGuard                  guard = {[&]() {
+        Tests::killAllWindows();
+        for (const char* layout : LAYOUTS)
+            getFromSocket(std::format("/eval hl.window_rule({{ name = 'stereo-tag-{}', enabled = false }})", layout));
+    }};
+
+    for (const char* layout : LAYOUTS)
+        OK(getFromSocket(std::format("/eval hl.window_rule({{ name = 'stereo-tag-{}', stereo = '{} always', match = {{ tag = 'stereo-{}' }} }})", layout, layout, layout)));
+
+    SPAWN_KITTY(TARGET);
+    SPAWN_KITTY(OTHER);
+
+    const auto focus = [&](const char* cls) { OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ window = 'class:{}' }})", cls))); };
+    // the window's tags and resolved stereo layout, read with it focused; focus goes back to OTHER
+    const auto stateOf = [&](const char* cls) {
+        Tests::sync();
+        focus(cls);
+        const auto DUMP = getFromSocket("/activewindow");
+        focus(OTHER);
+        return std::format("tags=[{}] stereo={}", Tests::getAttribute(DUMP, "tags"), Tests::getAttribute(DUMP, "stereo"));
+    };
+
+    focus(TARGET);
+    const auto TARGET_DUMP = getFromSocket("/activewindow");
+    const auto TARGET_PID  = Tests::getAttribute(TARGET_DUMP, "pid");
+    // "Window <hex> -> <title>:" — not getWindowID, which assumes a 12-digit address
+    const auto TARGET_ADDR = TARGET_DUMP.substr(7, TARGET_DUMP.find(" -> ") - 7);
+    focus(OTHER);
+    ASSERT(stateOf(TARGET), std::string("tags=[] stereo=off"));
+
+    NLog::log("{}Lua form, class selector", Colors::YELLOW);
+    OK(getFromSocket(std::format("/dispatch hl.dsp.window.tag({{ tag = '+stereo-hsbs', window = 'class:{}' }})", TARGET)));
+    EXPECT(stateOf(TARGET), std::string("tags=[stereo-hsbs] stereo=hsbs"));
+    EXPECT(stateOf(OTHER), std::string("tags=[] stereo=off"));
+    OK(getFromSocket(std::format("/dispatch hl.dsp.window.tag({{ tag = '-stereo-hsbs', window = 'class:{}' }})", TARGET)));
+    EXPECT(stateOf(TARGET), std::string("tags=[] stereo=off"));
+
+    NLog::log("{}Lua form, pid selector (what the mpv script sends)", Colors::YELLOW);
+    OK(getFromSocket(std::format("/dispatch hl.dsp.window.tag({{ tag = '+stereo-sbs', window = 'pid:{}' }})", TARGET_PID)));
+    EXPECT(stateOf(TARGET), std::string("tags=[stereo-sbs] stereo=sbs"));
+    OK(getFromSocket(std::format("/dispatch hl.dsp.window.tag({{ tag = '-stereo-sbs', window = 'pid:{}' }})", TARGET_PID)));
+    EXPECT(stateOf(TARGET), std::string("tags=[] stereo=off"));
+
+    NLog::log("{}Classic form, pid selector", Colors::YELLOW);
+    OK(getFromSocket(std::format("/dispatch tagwindow +stereo-sbs pid:{}", TARGET_PID)));
+    EXPECT(stateOf(TARGET), std::string("tags=[stereo-sbs] stereo=sbs"));
+    EXPECT(stateOf(OTHER), std::string("tags=[] stereo=off"));
+
+    NLog::log("{}Classic form, address selector, untag", Colors::YELLOW);
+    OK(getFromSocket(std::format("/dispatch tagwindow -stereo-sbs address:0x{}", TARGET_ADDR)));
+    EXPECT(stateOf(TARGET), std::string("tags=[] stereo=off"));
+
+    NLog::log("{}Classic form, no selector: the focused window", Colors::YELLOW);
+    focus(OTHER);
+    OK(getFromSocket("/dispatch tagwindow +stereo-hsbs"));
+    EXPECT(stateOf(OTHER), std::string("tags=[stereo-hsbs] stereo=hsbs"));
+    EXPECT(stateOf(TARGET), std::string("tags=[] stereo=off"));
+    OK(getFromSocket("/dispatch tagwindow -stereo-hsbs"));
+
+    NLog::log("{}Classic form, a crafted tag stays a literal tag", Colors::YELLOW);
+    // were the tag spliced into the Lua, the second half would tag the focused window `pwned`
+    OK(getFromSocket(std::format("/dispatch tagwindow +x\"}})hl.dispatch(hl.dsp.window.tag({{tag='+pwned'}}))-- class:{}", TARGET)));
+    EXPECT(stateOf(OTHER), std::string("tags=[] stereo=off"));
+    EXPECT_CONTAINS(stateOf(TARGET), "x\"})hl.dispatch(hl.dsp.window.tag({tag='+pwned'}))--");
+
+    NLog::log("{}Not on the allowlist: still the upstream note", Colors::YELLOW);
+    EXPECT_CONTAINS(getFromSocket("/dispatch pin active"), "your syntax might need to be updated");
+}

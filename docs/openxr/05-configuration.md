@@ -2139,10 +2139,19 @@ the call is a no-op.
 A player cannot set an xdg tag from a script, but it does not need to. mpv is the one Linux player
 that exposes the container's stereo metadata (Matroska `StereoMode`, ISOBMFF `st3d`, read through
 FFmpeg) as the property `video-params/stereo-in`, and `contrib/mpv-hypxr-stereo.lua` observes it
-and **tags mpv's own window** — a plain Hyprland window tag, via `hyprctl dispatch tagwindow`, no
-XR verb anywhere. Copy it to `~/.config/mpv/scripts/` and add the static rules it expects:
+and **tags mpv's own window** `stereo-<layout>` — a plain Hyprland window tag, via `hyprctl
+dispatch`, no XR verb anywhere. Copy it to `~/.config/mpv/scripts/` and add the static rules it
+expects:
+
+```lua
+for _, layout in ipairs({ "sbs", "hsbs", "tab", "htab" }) do
+    hl.window_rule({ name = "stereo-tag-" .. layout, stereo = layout .. " always",
+                     match = { tag = "stereo-" .. layout } })
+end
+```
 
 ```ini
+# classic hyprland.conf
 windowrule = stereo sbs  always, match:tag stereo-sbs
 windowrule = stereo hsbs always, match:tag stereo-hsbs
 windowrule = stereo tab  always, match:tag stereo-tab
@@ -2150,7 +2159,40 @@ windowrule = stereo htab always, match:tag stereo-htab
 ```
 
 Now every 3D file that carries correct metadata engages by itself, and the tag is dropped when the
-next file is mono.
+next file is mono. Game mods that render their own stereo (Torchbearer, Alan Wake Remastered) use
+the same tags, set on their own window over the Hyprland IPC socket while their stereo output is on.
+
+#### Sending the tag — the classic form works under a Lua config (HypXRland only)
+
+Under the Lua config provider, upstream's `hyprctl dispatch X` (and socket1's `dispatch X`) is
+shorthand for `hl.dispatch(X)`. The tag written in Lua is:
+
+```sh
+hyprctl dispatch 'hl.dsp.window.tag({ tag = "+stereo-sbs", window = "pid:1234" })'
+```
+
+The classic `hyprctl dispatch tagwindow +stereo-sbs pid:1234` is a Lua syntax error under that
+rule, and the tag silently never lands. That classic line is what the mpv script and the game mods
+have always sent, so **HypXRland translates a small allowlist of classic dispatchers** to their
+Lua equivalent before evaluating (`src/config/lua/LegacyDispatch.cpp`). Both forms above do the
+same thing, from `hyprctl` or raw over socket1. Upstream Hyprland does not do this.
+
+| classic | becomes |
+|---|---|
+| `tagwindow <tag>` | `hl.dsp.window.tag({ tag = <tag> })` — the focused window |
+| `tagwindow <tag> <selector>` | `hl.dsp.window.tag({ tag = <tag>, window = <selector> })` |
+
+- The tag is the first word after `tagwindow`. The selector is the rest of the line, trimmed, so
+  `title:My Movie` works. Any window selector is accepted (`pid:`, `address:0x…`, `class:`, …).
+- Both values become quoted Lua strings, with every quote, backslash and control byte escaped, so
+  a tag cannot inject Lua.
+- A line is classic only if its first word is exactly an allowlisted name. Lua syntax is never
+  rewritten. Any other classic line still gets upstream's "your syntax might need to be updated"
+  note.
+
+The mpv script does not rely on this translation. It sends the Lua form first and falls back to
+the classic form only if the compositor doesn't answer `ok`, so it also works on stock 0.57 and on
+a hyprlang compositor.
 
 While a layout is tagged the script also holds up **mpv's** end of the contract above, because that
 half is invisible until you are wearing the headset: it turns `keepaspect` **off** so the packed

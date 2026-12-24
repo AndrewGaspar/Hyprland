@@ -31,6 +31,7 @@ using namespace Hyprutils::String;
 
 #include "../../config/shared/complex/ComplexDataTypes.hpp"
 #include "../../config/lua/ConfigManager.hpp"
+#include "../../config/lua/LegacyDispatch.hpp"
 #include "../../config/ConfigValue.hpp"
 #include "../../config/shared/parserUtils/ParserUtils.hpp"
 #include "../../config/shared/inotify/ConfigWatcher.hpp"
@@ -1371,12 +1372,20 @@ static std::string dispatchRequest(eHyprCtlOutputFormat format, std::string in) 
     in = in.substr(in.find_first_of(' ') + 1);
 
     if (Config::mgr()->type() == Config::CONFIG_LUA) {
+        // HypXRland: a few classic dispatchers are a published ABI (mpv-hypxr-stereo.lua and game
+        // mods send `dispatch tagwindow +stereo-<layout> <selector>`), so translate those to their
+        // Lua equivalent instead of evaluating a guaranteed syntax error. §8.6 of
+        // docs/openxr/05-configuration.md.
+        const auto TRANSLATED = Config::Lua::translateLegacyDispatch(in);
+        if (TRANSLATED)
+            LOG(Log::DEBUG, "Hyprctl: classic dispatch translated for lua: {} -> {}", in, *TRANSLATED);
+
         // For lua, this is just a wrapper for `eval("hl.dispatch(in)")
-        std::string evalStr = std::format("return hl.dispatch({})", in);
+        std::string evalStr = std::format("return hl.dispatch({})", TRANSLATED.value_or(in));
         auto        luaMgr  = dynamicPointerCast<Config::Lua::CConfigManager>(WP<Config::IConfigManager>(Config::mgr()));
         auto        ret     = luaMgr->eval(evalStr).value_or("ok");
 
-        if (ret.starts_with("ok") || in.contains("(") /* this likely means the user is passing a valid lua dispatch string */)
+        if (ret.starts_with("ok") || TRANSLATED || in.contains("(") /* this likely means the user is passing a valid lua dispatch string */)
             return ret;
 
         // the user likely is trying to dispatch old hyprlang stuff via lua, let them know
