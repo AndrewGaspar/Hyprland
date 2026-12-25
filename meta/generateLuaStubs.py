@@ -903,6 +903,10 @@ def generate_stub(root: Path) -> str:
         if path == ["plugin"]:
             fields.append(("[string]", "any", False))
 
+        # hl.features keys are pushed from a C++ array, so name them here generically
+        if path == ["features"]:
+            fields.append(("[string]", "true|nil", False))
+
         operator_call = None
         if path and path[-1] in callable_namespaces:
             operator_call = "fun(...): any"

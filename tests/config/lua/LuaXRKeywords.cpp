@@ -129,6 +129,11 @@ namespace {
             return m_mgr.getErrors();
         }
 
+        // A config reload: a brand-new Lua state with freshly registered bindings.
+        void reload() {
+            CConfigManagerXRLuaTestAccessor::initializeOwnedLuaState(m_mgr, m_mainConfig);
+        }
+
       private:
         CScopedCompositor     m_compositor;
         CTempDir              m_tmp;
@@ -188,6 +193,40 @@ namespace {
         EXPECT_EQ(lua.conds.anchorState, classic.conds.anchorState);
         EXPECT_EQ(lua.conds.fullscreen, classic.conds.fullscreen);
     }
+}
+
+// ---- hl.features ----
+
+// hl.version() is the upstream version for every HypXRland build, so a shared config guards newer
+// config surface on hl.features instead. The guard documented in docs/openxr/13-stereo-sr.md §14
+// must take the "supported" branch here.
+TEST(ConfigLuaFeatures, stereoSrIsAdvertised) {
+    CXRLuaFixture fx;
+
+    fx.run(R"LUA(
+        assert(type(hl.features) == "table", "hl.features is missing")
+        assert(hl.features.stereo_sr == true, "hl.features.stereo_sr is not true")
+        assert(hl.features.no_such_feature == nil, "unknown features must read as nil")
+        if not (hl.features and hl.features.stereo_sr) then error("documented guard took the old-build branch") end
+    )LUA");
+    EXPECT_EQ(fx.errors(), "");
+}
+
+// A config scribbling on the table only affects its own run: the next reload starts clean.
+TEST(ConfigLuaFeatures, writesDoNotSurviveAReload) {
+    CXRLuaFixture fx;
+
+    fx.run(R"LUA(
+        hl.features.stereo_sr = nil
+        hl.features.made_up   = true
+    )LUA");
+
+    fx.reload();
+
+    fx.run(R"LUA(
+        assert(hl.features.stereo_sr == true, "stereo_sr was not restored on reload")
+        assert(hl.features.made_up == nil, "a config-written key leaked into the next reload")
+    )LUA");
 }
 
 // ---- hl.xr_monitor ----

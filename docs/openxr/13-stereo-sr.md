@@ -804,6 +804,18 @@ hl.monitor({ output = "DP-4", mode = "3840x2160@60", position = "2560x0", scale 
 The classic form is `monitor = DP-4, 3840x2160@60, 2560x0, 1.5, stereo:sr`. Any scale works; layout
 is the same as without `stereo`.
 
+**Guarding a shared config.** Every HypXRland build reports the same `hl.version()`, and an older
+one given `stereo = "sr"` reports a config error and adds the rule without it. A config shared with
+older builds tests `hl.features` instead (`nil` on builds older than the table itself):
+
+```lua
+if hl.features and hl.features.stereo_sr then
+    hl.monitor({ output = "DP-4", stereo = "sr" })
+end
+```
+
+The `stereo_sr` key covers both the monitor field and the `stereo_sr` options below.
+
 **Tag windows.** Use exactly the tags `stereo:sbs` uses:
 - a window rule `stereo = "sbs"` (full-width side by side) or `stereo = "hsbs"` (half-width), with
   `always` to bypass the fullscreen gate;

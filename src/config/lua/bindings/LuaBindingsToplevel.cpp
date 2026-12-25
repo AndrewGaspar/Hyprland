@@ -29,6 +29,7 @@ extern "C" {
 #include <lua.h>
 #include <lauxlib.h>
 #include <xkbcommon/xkbcommon.h>
+#include <array>
 }
 
 static std::expected<std::vector<std::string>, std::string> parseKeyString(std::string_view value) {
@@ -267,6 +268,14 @@ static int hlVersion(lua_State* L) {
     return 1;
 }
 
+// hl.features: one `name = true` entry per feature a config may need to guard against older HypXRland
+// builds, which report the same hl.version() as newer ones. Add a key whenever adding user-visible
+// config surface a shared config might use; never remove one while the feature still exists.
+// Configs test it as `if hl.features and hl.features.<name> then ... end`.
+static constexpr std::array LUA_CONFIG_FEATURES = {
+    "stereo_sr", // monitor `stereo = "sr"` + the stereo_sr:* options (docs/openxr/13-stereo-sr.md)
+};
+
 static int hlGetPlugins(lua_State* L) {
     if (!g_pPluginSystem) {
         lua_newtable(L);
@@ -475,6 +484,14 @@ void Internal::registerToplevelBindings(lua_State* L, CConfigManager* mgr) {
 
     Internal::setFn(L, "dispatch", hlDispatch);
     Internal::setFn(L, "version", hlVersion);
+
+    lua_newtable(L);
+    for (const auto FEATURE : LUA_CONFIG_FEATURES) {
+        lua_pushboolean(L, true);
+        lua_setfield(L, -2, FEATURE);
+    }
+    lua_setfield(L, -2, "features");
+
     Internal::setFn(L, "get_loaded_plugins", hlGetPlugins);
     Internal::setFn(L, "exec_cmd", hlExecCmd);
 

@@ -22,6 +22,10 @@ surface.
     `viewpoint` (`WINDOW_RULE_EFFECT_DESCS`, `LuaBindingsInternal.hpp`), layer-rule `depth`;
   - dispatcher: `hl.dsp.xrmonitor("verb args")`, registered with `Internal::setDispatcherFn`, body in
     the front-end-free `src/openxr/XRDispatch.cpp`.
+  - feature flags: `hl.features` (`LUA_CONFIG_FEATURES`, `LuaBindingsToplevel.cpp`), one
+    `name = true` key per feature a config may need to guard against older builds, since
+    `hl.version()` is the upstream version for all of them. Add a key with any new user-visible
+    config surface; never remove one while the feature exists.
 - **Lua literals must match the declared type.** Bool → `true/false`, Int/Float → number,
   String → a quoted string even when it looks numeric (`inhibit_idle = "1"`,
   `monitors_follow_session = "visible"`, `gpu = "/dev/dri/renderD129"`). A wrong type is an
