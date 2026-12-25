@@ -289,7 +289,9 @@ void CMonitorRuleManager::ensureVRR(PHLMONITOR pMonitor) {
         if (!m->m_output || m->m_createdByUser)
             return;
 
-        const auto USEVRR = m->m_activeMonitorRule.m_vrr.has_value() ? m->m_activeMonitorRule.m_vrr.value() : *PVRR;
+        // stereo:sr: the weave is timed for a fixed refresh (its eye-position prediction targets
+        // the next vblank), so a light-field panel never runs VRR (docs/openxr/13-stereo-sr.md §5.5)
+        const auto USEVRR = m->m_stereoMode == Config::STEREO_SR ? 0 : m->m_activeMonitorRule.m_vrr.has_value() ? m->m_activeMonitorRule.m_vrr.value() : *PVRR;
 
         if (USEVRR == 0) {
             if (m->m_vrrActive) {

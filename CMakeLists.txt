@@ -423,6 +423,8 @@ if(USE_TRACY)
 endif()
 
 add_library(hyprland_lib STATIC ${SRCFILES})
+# stereo:sr looks for its weave helper here first (src/output/srweave/WeaveController.cpp)
+target_compile_definitions(hyprland_lib PRIVATE HYPXR_SRWEAVE_INSTALL_PATH="${CMAKE_INSTALL_FULL_LIBEXECDIR}/hypxrland/hypxr-srweave")
 add_executable(Hyprland src/main.cpp ${TRACY_CPP_FILES})
 target_link_libraries(Hyprland hyprland_lib)
 

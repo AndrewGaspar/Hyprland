@@ -2,6 +2,7 @@
 #include "../desktop/view/window/WindowEffectsController.hpp"
 #include "../desktop/view/window/WindowPresentation.hpp"
 #include "StereoPacking.hpp"
+#include "srweave/WeaveController.hpp"
 #include "../helpers/MiscFunctions.hpp"
 #include "../macros.hpp"
 #include "SharedDefs.hpp"
@@ -482,6 +483,8 @@ void CMonitor::onDisconnect(bool destroy) {
 
     // stereo: drop the per-monitor software-cursor lock a stereo output holds (research/24 §3.7)
     updateStereoCursorLock();
+    // ...and a stereo:sr output's weave helper (its lens request goes with it)
+    updateSrWeave();
 
     State::Workspace::monitorDisconnected(m_self.lock());
 
@@ -702,6 +705,7 @@ bool CMonitor::applyMonitorRuleSoft(Config::CMonitorRule&& pMonitorRule) {
     // §3.4 item 15b: arm/disarm the mode-list watch on the same edge the pack itself moves. Both
     // apply paths end here, so this is the one place that sees every stereo transition.
     updateStereoWatch();
+    updateSrWeave();
 
     updateMatrix();
 
@@ -1040,7 +1044,7 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
     // when stereo is off. Also, per-eye pixel mapping wants scale 1.0 on a physically-split panel
     // (§3.8) — warn, but honor the config.
     const Vector2D SCALEBASE = paneSize();
-    if (isStereo() && !RULE->m_stereoVirtualMode && m_scale != 1.F && !autoScale)
+    if (isStereo() && !RULE->m_stereoVirtualMode && !Monitor::Stereo::weavesOffscreen(m_stereoMode) && m_scale != 1.F && !autoScale)
         LOG(Log::WARN, "Monitor {}: stereo output with scale {:.2f} != 1.0 — the physical per-eye split maps 1:1 only at scale 1.0", m_name, m_scale);
 
     Vector2D logicalSize = Monitor::Stereo::scaleValidationSize(m_pixelSize, m_stereoMode, m_scale);
@@ -1409,7 +1413,7 @@ float CMonitor::getDefaultScale() {
     // 1:1 onto, its "mode" is a swapchain it sized itself, and the pane is exactly the size the user
     // declared. Pinning 1.0 there would shrink every XR desktop by openxr:default_monitor_scale the
     // moment the depth producer engaged — a visible, unasked-for reflow of the whole session.
-    if (isStereo() && !m_stereoVirtualMode)
+    if (isStereo() && !m_stereoVirtualMode && !Monitor::Stereo::weavesOffscreen(m_stereoMode))
         return 1;
 
     static constexpr double MMPERINCH = 25.4;
@@ -1866,6 +1870,17 @@ void CMonitor::sanitizeStereoMode(const Vector2D& requestedMode) {
     if (!isStereo())
         return;
 
+    // stereo:sr weaves for a panel whose lenticules run along its native scanout: a rotated or
+    // flipped output cannot be woven (docs/openxr/13-stereo-sr.md §2). Whether the mode is the
+    // panel's native one is only known from the runtime; the weave controller checks that.
+    if (Monitor::Stereo::weavesOffscreen(m_stereoMode) && m_transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+        const auto ERRSTR = std::format("Monitor {}: stereo:sr needs an unrotated output (transform 0) — disabling stereo", m_name);
+        LOG(Log::ERR, "{}", ERRSTR);
+        ErrorOverlay::overlay()->queueError(ERRSTR);
+        m_stereoMode = Config::STEREO_OFF;
+        return;
+    }
+
     // A VIRTUAL pack derives its mode from a per-pane resolution, so a rule that names no
     // resolution has nothing to derive from (research/24 WP X3). `preferred` and the
     // highrr/highres/maxwidth sentinels come through requestedMode() untouched, the mode search
@@ -1997,6 +2012,17 @@ void CMonitor::clearStereoWatch() {
     m_stereoWatchTimer->cancel();
     g_pEventLoopManager->removeTimer(m_stereoWatchTimer);
     m_stereoWatchTimer.reset();
+}
+
+void CMonitor::updateSrWeave() {
+    const bool WANT = Monitor::Stereo::weavesOffscreen(m_stereoMode) && m_enabled && m_output && !isMirror();
+    if (WANT == (m_srWeave != nullptr))
+        return;
+
+    if (WANT)
+        m_srWeave = makeUnique<SrWeave::CWeaveController>(m_self.lock());
+    else
+        m_srWeave.reset();
 }
 
 void CMonitor::updateStereoCursorLock() {

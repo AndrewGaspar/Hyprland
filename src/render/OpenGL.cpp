@@ -38,6 +38,8 @@
 #include "../managers/screenshare/ScreenshareManager.hpp"
 #include "../notification/NotificationOverlay.hpp"
 #include "../state/MonitorState.hpp"
+#include "../output/StereoPacking.hpp"
+#include "../output/srweave/WeaveController.hpp"
 #include "errorOverlay/Overlay.hpp"
 #include "helpers/Color.hpp"
 #include "macros.hpp"
@@ -945,7 +947,72 @@ void CHyprOpenGLImpl::end(CRenderContext& ctx) {
                     renderTexturePrimitive(ctx, r.texture, r.box);
             };
 
-            if UNLIKELY (PMONITOR->isStereo() && !ctx.m_gl.fakeFrame) {
+            if UNLIKELY (Monitor::Stereo::weavesOffscreen(PMONITOR->m_stereoMode) && !ctx.m_gl.fakeFrame) {
+                // stereo:sr (docs/openxr/13-stereo-sr.md §5). The scanout holds ONE picture: the
+                // newest woven output the helper has finished (C1: one refresh behind), or plain 2D
+                // — pane 0, resolved exactly as the stock path below resolves its one composite. On
+                // a frame that weaves, both panes are first packed side by side into a weave-input
+                // dmabuf at the helper's pane size, and handed over behind an EGL fence created
+                // after the present blit, so that the fence also covers this frame's read of the
+                // output slot it presents.
+                const auto SR                  = PMONITOR->m_srWeave.get();
+                const bool PERPANE             = !ctx.m_data.stereoPaneFBs.empty();
+                const auto LASTTEX             = ctx.m_data.currentFB->getTexture();
+                PMONITOR->m_stereoContentPanes = ctx.m_data.stereoContentDrawn && PERPANE;
+
+                SResolvedComposite pane0 = RESOLVE(PERPANE ? ctx.m_data.stereoPaneFBs[0]->getTexture() : LASTTEX);
+                auto               slots = SR ? SR->acquireSlots() : std::nullopt;
+                if (slots) {
+                    const auto RB = g_pHyprRenderer->getOrCreateRenderbuffer(slots->input, slots->inputFormat);
+                    if (RB && RB->good()) {
+                        // the pack is a scaled copy of whole panes: scissor nothing away
+                        const CRegion SAVEDDAMAGE = ctx.m_data.damage;
+                        ctx.m_data.damage         = CRegion{0, 0, PMONITOR->m_transformedSize.x, PMONITOR->m_transformedSize.y};
+                        for (int i = 0; i < 2; ++i) {
+                            SResolvedComposite pane1;
+                            if (i == 1 && PERPANE)
+                                pane1 = RESOLVE(LASTTEX);
+                            g_pHyprRenderer->bindFB(ctx, RB->getFB());
+                            g_pHyprRenderer->setProjectionType(ctx, RPT_OUTPUT);
+                            ctx.m_data.transformDamage = true;
+                            setViewport(i * slots->paneW, 0, slots->paneW, slots->paneH);
+                            m_scissorOffset = {sc<double>(i * slots->paneW), 0.0};
+                            BLIT(i == 1 && PERPANE ? pane1 : pane0);
+                            RELEASE(pane1);
+                        }
+                        m_scissorOffset   = {};
+                        ctx.m_data.damage = SAVEDDAMAGE;
+                    } else {
+                        LOG(Log::ERR, "stereo:sr {}: cannot render into the weave input", PMONITOR->m_name);
+                        slots.reset();
+                    }
+                }
+
+                BINDOUTPUT();
+                const auto WOVEN = SR ? SR->presentableTexture() : nullptr;
+                if (WOVEN) {
+                    // the woven image is final panel pixels: no CM, no scaling, the whole output
+                    const CRegion SAVEDDAMAGE = ctx.m_data.damage;
+                    ctx.m_data.damage         = CRegion{0, 0, PMONITOR->m_transformedSize.x, PMONITOR->m_transformedSize.y};
+                    renderTexturePrimitive(ctx, WOVEN, CBox{{}, PMONITOR->m_transformedSize});
+                    ctx.m_data.damage = SAVEDDAMAGE;
+                } else
+                    BLIT(pane0);
+                RELEASE(pane0);
+
+                if (slots) {
+                    Hyprutils::OS::CFileDescriptor fence;
+                    if (m_exts.EGL_ANDROID_native_fence_sync_ext) {
+                        if (auto sync = CEGLSync::create(); sync && sync->isValid())
+                            fence = std::move(sync->takeFd());
+                    }
+                    if (!fence.isValid())
+                        glFinish(); // no fence to hand over: the helper may read the input the moment it gets it
+                    SR->submit(*slots, std::move(fence));
+                }
+                if (SR)
+                    SR->framePresented(WOVEN != nullptr);
+            } else if UNLIKELY (PMONITOR->isStereo() && !ctx.m_gl.fakeFrame) {
                 // stereo pack (research/24 §3.3(i)): everything above is ONE pane; assemble the
                 // mode-sized scanout frame with one blit per pane. The destination box is expressed as
                 // the GL viewport (the pane projection fills NDC, the viewport places it), and the

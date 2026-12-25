@@ -4,6 +4,7 @@
 #include "../../desktop/view/window/WindowPresentation.hpp"
 #include "../../desktop/view/window/WindowSwallowController.hpp"
 #include "../../output/Monitor.hpp"
+#include "../../output/srweave/WeaveController.hpp"
 #include "../../pointer/PointerManager.hpp"
 #include "workspace/AbstractWorkspace.hpp"
 
@@ -238,11 +239,13 @@ std::string CCommandFormatter::getMonitorData(PHLMONITOR m, eHyprCtlOutputFormat
     const std::string STEREO_JSON = m->isStereo() ?
         std::format("\n    \"stereo\": \"{}\",\n    \"scanoutWidth\": {},\n    \"scanoutHeight\": {},\n    \"stereoComposites\": {},\n    \"stereoContent\": {},",
                     Config::stereoModeToString(m->m_stereoMode), sc<int>(m->m_pixelSize.x), sc<int>(m->m_pixelSize.y), m->m_stereoComposites,
-                    m->m_stereoContentPanes ? "true" : "false") :
+                    m->m_stereoContentPanes ? "true" : "false") +
+            (m->m_srWeave ? m->m_srWeave->describe(true) : std::string{}) :
         "";
     const std::string STEREO_TEXT = m->isStereo() ?
         std::format("\n\tstereo: {} (scanout {}x{}, {} composite{}, content {})", Config::stereoModeToString(m->m_stereoMode), sc<int>(m->m_pixelSize.x),
-                    sc<int>(m->m_pixelSize.y), m->m_stereoComposites, m->m_stereoComposites == 1 ? "" : "s", m->m_stereoContentPanes ? "per-eye" : "mono") :
+                    sc<int>(m->m_pixelSize.y), m->m_stereoComposites, m->m_stereoComposites == 1 ? "" : "s", m->m_stereoContentPanes ? "per-eye" : "mono") +
+            (m->m_srWeave ? m->m_srWeave->describe(false) : std::string{}) :
         "";
 
     if (format == eHyprCtlOutputFormat::FORMAT_JSON) {

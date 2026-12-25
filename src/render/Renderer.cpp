@@ -47,6 +47,8 @@
 #include "../output/Monitor.hpp"
 #include "../output/OutputCommitCoordinator.hpp"
 #include "../output/StereoPacking.hpp"
+#include "../output/srweave/WeaveController.hpp"
+#include "../managers/SessionLockManager.hpp"
 #include "../state/MonitorState.hpp"
 #include "../state/WorkspaceState.hpp"
 #include "macros.hpp"
@@ -467,6 +469,11 @@ static bool blurSourceIsRaised(const PHLMONITOR& monitor) {
 
 bool IHyprRenderer::depthProducerActive(const PHLMONITOR& monitor) {
     if (!monitor || !monitor->isStereo() || monitor->isMirror() || monitor->stereoPaneCount() < 2)
+        return false;
+
+    // stereo:sr (docs/openxr/13-stereo-sr.md §1): the panel goes 3D for stereo CONTENT only. A
+    // depth desktop would hold the lens on whenever a window is raised, i.e. always.
+    if (Monitor::Stereo::weavesOffscreen(monitor->m_stereoMode))
         return false;
 
     static auto PSCALE = CConfigValue<Config::FLOAT>("decoration:depth_scale");
@@ -2823,7 +2830,18 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
     // When something DOES differ we composite the desktop once per pane with the eye index in the
     // render data. This is layered stereo, not an image-space warp: what a raised window uncovers
     // is drawn, because it was always going to be drawn (§6.1).
-    const int     PANES      = (depthProducerActive(pMonitor) || stereoContentActive(pMonitor)) ? pMonitor->stereoPaneCount() : 1;
+    //
+    // stereo:sr (docs/openxr/13-stereo-sr.md §5) asks its weave controller instead: the second
+    // composite is only worth drawing on a frame that will be woven, and the controller owns the
+    // lens hysteresis that decides that. A frame that is not woven is exactly a stereo:off frame.
+    const bool STEREOCONTENT = stereoContentActive(pMonitor);
+    bool       srWeaves      = false;
+    if UNLIKELY (pMonitor->m_srWeave) {
+        const bool WANT3D = STEREOCONTENT && pMonitor->m_dpmsStatus && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
+        srWeaves          = pMonitor->m_srWeave->beginFrame(WANT3D);
+    }
+    const int     PANES      = Monitor::Stereo::weavesOffscreen(pMonitor->m_stereoMode) ? (srWeaves && STEREOCONTENT ? 2 : 1) :
+                                                                                          ((depthProducerActive(pMonitor) || STEREOCONTENT) ? pMonitor->stereoPaneCount() : 1);
     const CRegion PANEDAMAGE = ctx.m_data.damage;
 
     // ...and how many DISTINCT composites actually reach the pack, counted as they are handed over
@@ -2989,6 +3007,14 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
 
     if (shouldTear && submitted)
         pMonitor->m_tearingState.busy = true;
+
+    // stereo:sr: a woven picture depends on where the viewer's eyes are, so a weaving monitor
+    // repaints every refresh even when nothing on it changed, and a debounce that is running needs
+    // the frame that ends it (docs/openxr/13-stereo-sr.md §5.4)
+    if UNLIKELY (pMonitor->m_srWeave && pMonitor->m_srWeave->wantsContinuousFrames()) {
+        damageMonitor(pMonitor);
+        pMonitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_RENDER_MONITOR);
+    }
 
     if (*PDAMAGEBLINK || *PVFR == 0 || pMonitor->m_pendingFrame)
         pMonitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_RENDER_MONITOR);

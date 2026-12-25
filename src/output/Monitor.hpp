@@ -37,6 +37,10 @@
 class CSyncTimeline;
 class CEventLoopTimer;
 
+namespace SrWeave {
+    class CWeaveController;
+}
+
 namespace Monitor {
     class CMonitorResources;
     class CMonitorFrameScheduler;
@@ -130,6 +134,10 @@ namespace Monitor {
         // entered from a predicate over the scene, so a declared-but-invisible window is 2 composites
         // with this false.
         bool                        m_stereoContentPanes = false;
+
+        // stereo:sr (docs/openxr/13-stereo-sr.md): the weave helper, its rings and the lens policy.
+        // Exists exactly while m_stereoMode == STEREO_SR on an enabled output.
+        UP<SrWeave::CWeaveController> m_srWeave;
 
         // stereo (§3.4 item 15): the last mode search did not land on a mode the rule asked for —
         // the emergency any-available-mode fallback, or a total failure that kept the old mode.
@@ -468,6 +476,7 @@ namespace Monitor {
         // (a hardware cursor plane would be visible to one eye only)
         void                sanitizeStereoMode(const Vector2D& requestedMode);
         void                updateStereoCursorLock();
+        void                updateSrWeave();
         bool                m_stereoSWCursorLocked = false;
 
         // stereo output (research/24 §3.4 item 15b): the pack is a rule-apply-time decision, but a
