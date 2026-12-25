@@ -1,0 +1,106 @@
+#pragma once
+
+// The compositor-side decisions for a `stereo:sr` monitor, as plain state over injected time
+// (docs/openxr/13-stereo-sr.md §§6–7): helper lifecycle with respawn backoff, the lens hysteresis,
+// the weave-before-lens / 2D-before-lens-off ordering, and stall detection. No I/O, no GL, no
+// process handling — CWeaveController feeds it events and acts on its answers, and
+// tests/output/SrWeaveState.cpp drives the same code with a fake clock.
+
+#include <cstdint>
+#include <deque>
+
+namespace SrWeave {
+    struct SWeavePolicy {
+        int64_t lensOnDelayMs  = 250;   // stereo content visible this long before the panel goes 3D
+        int64_t lensOffDelayMs = 1500;  // ...and gone this long before it goes back to 2D
+        int64_t backoffBaseMs  = 1000;  // the 2nd consecutive helper loss waits this, doubling after
+        int64_t backoffMaxMs   = 30000; //
+        int64_t stableResetMs  = 60000; // a helper READY this long forgives the earlier losses
+        int64_t stallMs        = 1000;  // a WEAVE unanswered this long means the helper is wedged
+    };
+
+    enum eHelperPhase : uint8_t {
+        HELPER_STOPPED = 0, // never spawned
+        HELPER_STARTING,    // spawned, not READY yet (may legitimately wait for the display)
+        HELPER_READY,
+        HELPER_BACKOFF, // lost; respawn at nextSpawnAtMs()
+        HELPER_DISABLED,
+    };
+
+    enum eLensCommand : uint8_t {
+        LENS_CMD_NONE = 0,
+        LENS_CMD_ON,
+        LENS_CMD_OFF,
+    };
+
+    const char* phaseName(eHelperPhase phase);
+
+    class CWeaveState {
+      public:
+        explicit CWeaveState(const SWeavePolicy& policy = {});
+
+        void setPolicy(const SWeavePolicy& policy);
+
+        // --- helper lifecycle ---
+        bool shouldSpawn(int64_t nowMs) const;
+        void onSpawned(int64_t nowMs);
+        void onReady(int64_t nowMs);
+        // EOF, exit, stall, protocol error or a FAILED status: 2D at once, the helper's lens request
+        // died with it, and the respawn is scheduled. The FIRST loss respawns immediately (the new
+        // helper withdraws any 3D request as its first act); repeated losses back off.
+        void         onLost(int64_t nowMs);
+        void         disable();
+        eHelperPhase phase() const;
+        int          consecutiveLosses() const;
+        int64_t      nextSpawnAtMs() const;
+        int64_t      backoffDelayMs(int losses) const;
+
+        // --- the frame ---
+        // `want3D`: the scene predicate (stereo content visible, output on, session unlocked).
+        // `canWeave`: rings imported, the mode is the panel's native mode. Returns whether THIS
+        // frame packs and weaves. Rising edges wait lensOnDelayMs, falling edges lensOffDelayMs;
+        // a helper that is not READY or a ring that cannot weave drops to 2D without waiting.
+        bool beginFrame(int64_t nowMs, bool want3D, bool canWeave);
+        // after the frame went out; `presentedWoven`: the image came from the helper. The lens
+        // follows the picture, never leads it: ON only once a woven frame is on screen, OFF only
+        // once a 2D frame is.
+        eLensCommand endFrame(bool presentedWoven);
+        bool         weaving() const;
+        bool         lensOnRequested() const;
+        // a debounce timer is running: the caller should keep frames coming until it settles
+        bool transitionPending() const;
+
+        // --- weave flow control ---
+        void   onWeaveSent(int64_t nowMs);
+        void   onWeaveDone();
+        bool   stalled(int64_t nowMs) const;
+        size_t inFlight() const;
+
+      private:
+        SWeavePolicy        m_policy;
+        eHelperPhase        m_phase       = HELPER_STOPPED;
+        int                 m_losses      = 0;
+        int64_t             m_readySince  = 0;
+        int64_t             m_nextSpawnAt = 0;
+
+        bool                m_weaving     = false;
+        bool                m_lensOn      = false;
+        bool                m_haveWant    = false; // m_wantSince is valid
+        int64_t             m_wantSince   = 0;
+        bool                m_haveUnwant  = false; // m_unwantSince is valid
+        int64_t             m_unwantSince = 0;
+
+        std::deque<int64_t> m_sentAt;
+    };
+
+    // The per-eye pane the weave input is packed at (docs/openxr/13-stereo-sr.md §5.1).
+    // `viewScale` > 0 overrides: that fraction of the panel per eye. Otherwise the runtime's
+    // srDisplayGetRecommendedTextureSize (both views side by side, so half its width per eye), or
+    // half the panel each way when the runtime reports nothing. Always within [64, panel], even.
+    struct SPaneSize {
+        int  width                              = 0;
+        int  height                             = 0;
+        bool operator==(const SPaneSize&) const = default;
+    };
+    SPaneSize paneSizeFor(int panelW, int panelH, int recTexW, int recTexH, float viewScale);
+}

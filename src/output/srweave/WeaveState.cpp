@@ -1,0 +1,206 @@
+#include "WeaveState.hpp"
+
+#include <hyprutils/memory/Casts.hpp>
+
+#include <algorithm>
+#include <cmath>
+
+using namespace SrWeave;
+using Hyprutils::Memory::sc;
+
+const char* SrWeave::phaseName(eHelperPhase phase) {
+    switch (phase) {
+        case HELPER_STOPPED: return "stopped";
+        case HELPER_STARTING: return "starting";
+        case HELPER_READY: return "ready";
+        case HELPER_BACKOFF: return "backoff";
+        case HELPER_DISABLED: return "disabled";
+        default: return "?";
+    }
+}
+
+CWeaveState::CWeaveState(const SWeavePolicy& policy) : m_policy(policy) {
+    ;
+}
+
+void CWeaveState::setPolicy(const SWeavePolicy& policy) {
+    m_policy = policy;
+}
+
+bool CWeaveState::shouldSpawn(int64_t nowMs) const {
+    if (m_phase == HELPER_STOPPED)
+        return true;
+    return m_phase == HELPER_BACKOFF && nowMs >= m_nextSpawnAt;
+}
+
+void CWeaveState::onSpawned(int64_t nowMs) {
+    if (m_phase == HELPER_DISABLED)
+        return;
+    m_phase      = HELPER_STARTING;
+    m_readySince = nowMs;
+}
+
+void CWeaveState::onReady(int64_t nowMs) {
+    if (m_phase != HELPER_STARTING)
+        return;
+    m_phase      = HELPER_READY;
+    m_readySince = nowMs;
+}
+
+int64_t CWeaveState::backoffDelayMs(int losses) const {
+    if (losses <= 1)
+        return 0;
+    int64_t delay = m_policy.backoffBaseMs;
+    for (int i = 2; i < losses && delay < m_policy.backoffMaxMs; ++i) {
+        delay *= 2;
+    }
+    return std::min(delay, m_policy.backoffMaxMs);
+}
+
+void CWeaveState::onLost(int64_t nowMs) {
+    if (m_phase == HELPER_DISABLED)
+        return;
+
+    // a helper that ran cleanly for a while starts the count over
+    if (m_phase == HELPER_READY && nowMs - m_readySince >= m_policy.stableResetMs)
+        m_losses = 0;
+    ++m_losses;
+
+    m_phase       = HELPER_BACKOFF;
+    m_nextSpawnAt = nowMs + backoffDelayMs(m_losses);
+
+    m_weaving    = false;
+    m_lensOn     = false; // the request died with the helper; the next one starts withdrawn
+    m_haveWant   = false;
+    m_haveUnwant = false;
+    m_sentAt.clear();
+}
+
+void CWeaveState::disable() {
+    m_phase      = HELPER_DISABLED;
+    m_weaving    = false;
+    m_lensOn     = false;
+    m_haveWant   = false;
+    m_haveUnwant = false;
+    m_sentAt.clear();
+}
+
+eHelperPhase CWeaveState::phase() const {
+    return m_phase;
+}
+
+int CWeaveState::consecutiveLosses() const {
+    return m_losses;
+}
+
+int64_t CWeaveState::nextSpawnAtMs() const {
+    return m_nextSpawnAt;
+}
+
+bool CWeaveState::beginFrame(int64_t nowMs, bool want3D, bool canWeave) {
+    const bool ABLE = m_phase == HELPER_READY && canWeave;
+
+    if (!ABLE) {
+        // nothing to weave with: 2D now, no debounce, and no half-counted rise either
+        m_weaving    = false;
+        m_haveWant   = false;
+        m_haveUnwant = false;
+        return false;
+    }
+
+    if (want3D) {
+        m_haveUnwant = false;
+        if (!m_haveWant) {
+            m_haveWant  = true;
+            m_wantSince = nowMs;
+        }
+        if (!m_weaving && nowMs - m_wantSince >= m_policy.lensOnDelayMs)
+            m_weaving = true;
+    } else {
+        m_haveWant = false;
+        if (m_weaving) {
+            if (!m_haveUnwant) {
+                m_haveUnwant  = true;
+                m_unwantSince = nowMs;
+            }
+            if (nowMs - m_unwantSince >= m_policy.lensOffDelayMs) {
+                m_weaving    = false;
+                m_haveUnwant = false;
+            }
+        }
+    }
+
+    return m_weaving;
+}
+
+eLensCommand CWeaveState::endFrame(bool presentedWoven) {
+    if (m_phase != HELPER_READY)
+        return LENS_CMD_NONE;
+
+    if (m_weaving && presentedWoven && !m_lensOn) {
+        m_lensOn = true;
+        return LENS_CMD_ON;
+    }
+
+    if (!m_weaving && !presentedWoven && m_lensOn) {
+        m_lensOn = false;
+        return LENS_CMD_OFF;
+    }
+
+    return LENS_CMD_NONE;
+}
+
+bool CWeaveState::weaving() const {
+    return m_weaving;
+}
+
+bool CWeaveState::lensOnRequested() const {
+    return m_lensOn;
+}
+
+bool CWeaveState::transitionPending() const {
+    return (m_haveWant && !m_weaving) || (m_haveUnwant && m_weaving);
+}
+
+void CWeaveState::onWeaveSent(int64_t nowMs) {
+    m_sentAt.push_back(nowMs);
+}
+
+void CWeaveState::onWeaveDone() {
+    if (!m_sentAt.empty())
+        m_sentAt.pop_front();
+}
+
+bool CWeaveState::stalled(int64_t nowMs) const {
+    return !m_sentAt.empty() && nowMs - m_sentAt.front() >= m_policy.stallMs;
+}
+
+size_t CWeaveState::inFlight() const {
+    return m_sentAt.size();
+}
+
+static int roundEven(double v) {
+    return sc<int>(std::lround(v / 2.0)) * 2;
+}
+
+SPaneSize SrWeave::paneSizeFor(int panelW, int panelH, int recTexW, int recTexH, float viewScale) {
+    if (panelW <= 0 || panelH <= 0)
+        return {};
+
+    double w = 0, h = 0;
+    if (viewScale > 0.F) {
+        const double S = std::min(viewScale, 1.F);
+        w              = panelW * S;
+        h              = panelH * S;
+    } else if (recTexW > 0 && recTexH > 0) {
+        w = recTexW / 2.0;
+        h = recTexH;
+    } else {
+        w = panelW / 2.0;
+        h = panelH / 2.0;
+    }
+
+    // even (chroma-free formats do not care, but the helper's viewport math and every scaler do)
+    const auto EVEN = [](double v, int hi) { return std::clamp(roundEven(v), std::min(64, hi), hi); };
+    return {.width = EVEN(w, panelW), .height = EVEN(h, panelH)};
+}
