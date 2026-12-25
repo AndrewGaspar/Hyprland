@@ -443,3 +443,40 @@ TEST(StereoPacking, foldedDamageLandsExactlyOnThePaneDestinations) {
 
     EXPECT_EQ(rectsOf(foldPaneDamage(damage, MODE, STEREO_SBS)), expected);
 }
+
+// --- stereo:sr (docs/openxr/13-stereo-sr.md): mono geometry, two offscreen panes ---
+
+TEST(StereoPacking, srGeometryIsBitIdenticalToOff) {
+    // the logical monitor of a light-field panel is the whole mode: turning the lens on or off,
+    // or the rule from off to sr, must never relayout the desktop
+    for (const auto TRANSFORM : ALL_TRANSFORMS) {
+        for (const float SCALE : {1.F, 1.5F, 2.F, 1.25F}) {
+            for (const auto& MODE : {Vector2D{3840, 2160}, Vector2D{2560, 1440}}) {
+                const auto SR  = deriveGeometry(MODE, STEREO_SR, TRANSFORM, SCALE);
+                const auto OFF = deriveGeometry(MODE, STEREO_OFF, TRANSFORM, SCALE);
+                EXPECT_EQ(SR.logicalSize, OFF.logicalSize);
+                EXPECT_EQ(SR.transformedSize, OFF.transformedSize);
+                EXPECT_EQ(scaleValidationSize(MODE, STEREO_SR, SCALE), scaleValidationSize(MODE, STEREO_OFF, SCALE));
+                EXPECT_EQ(backComputeMode(SR.transformedSize, TRANSFORM, STEREO_SR), MODE);
+            }
+        }
+    }
+}
+
+TEST(StereoPacking, srHasTwoPanesButPacksNothingIntoTheScanout) {
+    EXPECT_EQ(packDivisor(STEREO_SR), Vector2D(1, 1));
+    EXPECT_EQ(paneCount(STEREO_SR), 2);
+    EXPECT_TRUE(weavesOffscreen(STEREO_SR));
+    EXPECT_FALSE(weavesOffscreen(STEREO_SBS));
+    EXPECT_FALSE(weavesOffscreen(STEREO_OFF));
+    EXPECT_EQ(paneSize({3840, 2160}, STEREO_SR), Vector2D(3840, 2160));
+    EXPECT_TRUE(modeDivides({3841, 2161}, STEREO_SR));
+    // a virtual pack never doubles an SR request (the token is physical-only anyway)
+    EXPECT_EQ(requestedMode({3840, 2160}, STEREO_SR, false), Vector2D(3840, 2160));
+}
+
+TEST(StereoPacking, srDamageIsNotFolded) {
+    CRegion d{100, 200, 300, 400};
+    auto    F = foldPaneDamage(d, {3840, 2160}, STEREO_SR);
+    EXPECT_EQ(F.getExtents(), d.getExtents());
+}

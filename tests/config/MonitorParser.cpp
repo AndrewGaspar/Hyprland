@@ -320,6 +320,12 @@ TEST(Config, monitorParserStereoAccepts) {
     EXPECT_TRUE(p2.parseStereo("off"));
     EXPECT_EQ(p2.rule().m_stereo, STEREO_OFF);
 
+    CMonitorRuleParser psr("DP-4");
+    EXPECT_TRUE(psr.parseStereo("sr"));
+    EXPECT_EQ(psr.rule().m_stereo, STEREO_SR);
+    EXPECT_FALSE(psr.getError().has_value());
+    EXPECT_STREQ(stereoModeToString(STEREO_SR), "sr");
+
     // an empty value (monitorv2's unset `stereo =` key) is "off", not an error
     CMonitorRuleParser p3("DP-1");
     EXPECT_TRUE(p3.parseStereo(""));
@@ -347,7 +353,7 @@ TEST(Config, monitorParserStereoRejectsUnimplementedLayouts) {
 }
 
 TEST(Config, monitorParserStereoRejectsGarbage) {
-    for (const auto* VALUE : {"SBS", "on", "1", "true", "sbs2", " sbs"}) {
+    for (const auto* VALUE : {"SBS", "on", "1", "true", "sbs2", " sbs", "SR", "leia"}) {
         CMonitorRuleParser parser("DP-1");
         EXPECT_FALSE(parser.parseStereo(VALUE)) << VALUE;
         EXPECT_TRUE(parser.getError().has_value()) << VALUE;

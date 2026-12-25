@@ -845,6 +845,16 @@ std::vector<SP<IValue>> Values::getConfigValues() {
         MS<Bool>("scrolling:wrap_swapcol", "Determines if column movement wraps around", true),
 
         /*
+         * stereo_sr: (monitor = ..., stereo:sr — docs/openxr/13-stereo-sr.md)
+         */
+
+        MS<String>("stereo_sr:helper", "path to the hypxr-srweave helper; empty = the installed one, else next to the Hyprland binary's build tree", STRVAL_EMPTY),
+        MS<Int>("stereo_sr:lens_on_delay_ms", "how long stereo content must be visible before a stereo:sr panel switches to 3D", 250, {.min = 0, .max = 10000}),
+        MS<Int>("stereo_sr:lens_off_delay_ms", "how long stereo content must be gone before a stereo:sr panel switches back to 2D", 1500, {.min = 0, .max = 60000}),
+        MS<Float>("stereo_sr:view_scale", "per-eye resolution of the weave input as a fraction of the panel (0 = the runtime's recommendation, 1920x1080 per eye on a 4K panel)",
+                  0.0, {.min = 0, .max = 1}),
+
+        /*
          * openxr:
          */
 

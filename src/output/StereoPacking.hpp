@@ -18,6 +18,9 @@ namespace Monitor::Stereo {
 
     // {columns, rows} of identical panes packed into the scanout mode. {1,1} when off;
     // F5 layouts (hsbs/tab/htab) are new divisors and destination boxes, not new mechanisms.
+    // STEREO_SR packs nothing into the scanout — its panes go OFFSCREEN into the weave input
+    // (docs/openxr/13-stereo-sr.md §2) — so its divisor is {1,1}: mono geometry, logical monitor
+    // = the whole mode, exactly as stereo:off.
     inline Vector2D packDivisor(Config::eMonitorStereoMode mode) {
         switch (mode) {
             case Config::STEREO_SBS: return {2, 1};
@@ -25,7 +28,16 @@ namespace Monitor::Stereo {
         }
     }
 
+    // the panes live outside the scanout buffer: the weave input of a light-field panel
+    inline bool weavesOffscreen(Config::eMonitorStereoMode mode) {
+        return mode == Config::STEREO_SR;
+    }
+
+    // how many per-eye composites the pane loop may produce — two for SR although its scanout
+    // holds one picture
     inline int paneCount(Config::eMonitorStereoMode mode) {
+        if (weavesOffscreen(mode))
+            return 2;
         const auto DIV = packDivisor(mode);
         return static_cast<int>(DIV.x * DIV.y);
     }
@@ -194,7 +206,7 @@ namespace Monitor::Stereo {
     // scanout buffer holds the same pane in every destination box, so fold the damage into each
     // before submitting to the output — D ∪ (D + paneW). Identity when off.
     inline CRegion foldPaneDamage(const CRegion& paneDamage, const Vector2D& pixelSize, Config::eMonitorStereoMode mode) {
-        if (mode == Config::STEREO_OFF)
+        if (mode == Config::STEREO_OFF || weavesOffscreen(mode))
             return paneDamage;
 
         CRegion folded;

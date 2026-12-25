@@ -39,11 +39,16 @@ namespace Config {
     enum eMonitorStereoMode : uint8_t {
         STEREO_OFF = 0,
         STEREO_SBS, // full side-by-side: mode = 2 panes wide, 1 tall
+        // glasses-free light-field panel (LeiaSR, docs/openxr/13-stereo-sr.md): MONO geometry — the
+        // logical monitor is the whole mode — and the two panes are packed OFFSCREEN into a weave
+        // input that an out-of-process helper (hypxr-srweave) weaves for the viewer's eyes.
+        STEREO_SR,
     };
 
     constexpr const char* stereoModeToString(eMonitorStereoMode mode) {
         switch (mode) {
             case STEREO_SBS: return "sbs";
+            case STEREO_SR: return "sr";
             default: return "off";
         }
     }

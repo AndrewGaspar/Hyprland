@@ -288,12 +288,14 @@ bool CMonitorRuleParser::parseStereo(const std::string& value) {
         m_rule.m_stereo = STEREO_OFF;
     else if (value == "sbs")
         m_rule.m_stereo = STEREO_SBS;
+    else if (value == "sr")
+        m_rule.m_stereo = STEREO_SR;
     else if (value == "hsbs" || value == "tab" || value == "htab") {
         // planned layouts (research/24 §3.8, WP F5) — reject loudly instead of silently packing wrong
-        m_error += "stereo layout '" + value + "' is not implemented yet (supported: off, sbs) ";
+        m_error += "stereo layout '" + value + "' is not implemented yet (supported: off, sbs, sr) ";
         return false;
     } else {
-        m_error += "invalid stereo mode '" + value + "' (supported: off, sbs) ";
+        m_error += "invalid stereo mode '" + value + "' (supported: off, sbs, sr) ";
         return false;
     }
     return true;
