@@ -10,10 +10,12 @@
 #include "Log.hpp"
 
 #include <fcntl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <charconv>
+#include <csignal>
 #include <format>
 #include <iostream>
 #include <string_view>
@@ -50,6 +52,14 @@ static std::optional<std::vector<float>> parseFloats(std::string_view s, size_t 
 }
 
 int main(int argc, char** argv) {
+    // die with the compositor: SIGTERM takes the clean path (lens request withdrawn, instance
+    // destroyed). A compositor that is already gone leaves us re-parented: exit at once.
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() == 1) {
+        Log::line("parent already exited");
+        return 1;
+    }
+
     SHelperOptions                      opts;
     std::string                         nodePath;
     int                                 fd = -1;

@@ -357,7 +357,7 @@ std::expected<SEncoded, std::string> SrWeave::Proto::encode(const T& msg, uint32
     return out;
 }
 
-std::expected<SEncoded, std::string> SrWeave::Proto::encode(const UMessage& msg, uint32_t seq) {
+std::expected<SEncoded, std::string> SrWeave::Proto::encodeVariant(const UMessage& msg, uint32_t seq) {
     return std::visit([seq](const auto& m) { return encode(m, seq); }, msg);
 }
 

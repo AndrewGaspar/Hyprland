@@ -46,6 +46,9 @@ namespace SrWeave {
         std::string createLens();
         bool        hasLens() const;
         std::string setLens(bool on);
+        bool        lensRequestedOn() const;
+        // srLensIsEnabledByPreference: does ANY connected client want 3D? nullopt = no answer
+        std::optional<bool> lensWantedByService() const;
 
         // fixed eyes instead of the tracker (deterministic self-tests); nullopt = tracked viewer
         std::string setSimulatedViewer(const std::optional<std::pair<Proto::SVec3, Proto::SVec3>>& eyes);

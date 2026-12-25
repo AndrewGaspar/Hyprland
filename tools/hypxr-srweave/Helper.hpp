@@ -48,7 +48,7 @@ namespace SrWeave {
 
         void startup();
         void tryBecomeReady();
-        void fail(uint16_t reason, const std::string& why);
+        void fail(uint16_t reason, std::string_view why);
         bool handle(Proto::SDecoded& msg);
         void onHello(const Proto::SHello& msg);
         void onImport(Proto::SImportBuffer& msg);
@@ -57,6 +57,7 @@ namespace SrWeave {
         void onSetLens(const Proto::SSetLens& msg);
         void onSetParams(const Proto::SSetParams& msg);
         void sendStatus();
+        void checkLensRelease();
         void sendFormats();
         template <typename T>
         void                                                                send(const T& msg);
@@ -82,5 +83,6 @@ namespace SrWeave {
         uint64_t                                                            m_weaves      = 0;
         std::chrono::steady_clock::time_point                               m_waitStart;
         bool                                                                m_waitHinted = false;
+        std::optional<std::chrono::steady_clock::time_point>                m_lensCheckAt;
     };
 }

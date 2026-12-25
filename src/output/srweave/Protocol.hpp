@@ -305,7 +305,7 @@ namespace SrWeave::Proto {
     // owns fds can be encoded in place, and one for the variant.
     template <typename T>
     std::expected<SEncoded, std::string> encode(const T& msg, uint32_t seq);
-    std::expected<SEncoded, std::string> encode(const UMessage& msg, uint32_t seq);
+    std::expected<SEncoded, std::string> encodeVariant(const UMessage& msg, uint32_t seq);
 
     // `fds` are the descriptors that arrived with the packet; they are consumed — moved into the
     // decoded message, or closed when the message does not carry them or the packet is rejected.

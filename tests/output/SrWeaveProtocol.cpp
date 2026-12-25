@@ -42,7 +42,7 @@ static bool fdIsOpen(int fd) {
 
 template <typename T>
 static T roundTrip(const UMessage& msg, std::vector<CFileDescriptor> fds = {}) {
-    auto enc = encode(msg, 42);
+    auto enc = encodeVariant(msg, 42);
     EXPECT_TRUE(enc.has_value()) << (enc ? "" : enc.error());
     if (!enc)
         return T{};
@@ -167,14 +167,16 @@ TEST(SrWeaveProtocol, ImportBufferEncodeRefusesMismatchedFds) {
 }
 
 TEST(SrWeaveProtocol, WeaveFenceFlagFollowsTheFence) {
-    SWeave in{.frameId         = 0xFFFFFFFF00000001ULL,
-              .inputId         = 3,
-              .outputId        = 4,
-              .layerId         = 0,
-              .flags           = WEAVE_HAS_ACQUIRE_FENCE | WEAVE_LAYER_UNCHANGED,
-              .originX         = -5,
-              .originY         = 7,
-              .targetPresentNs = 123456789012345ULL};
+    SWeave in{
+        .frameId         = 0xFFFFFFFF00000001ULL,
+        .inputId         = 3,
+        .outputId        = 4,
+        .layerId         = 0,
+        .flags           = WEAVE_HAS_ACQUIRE_FENCE | WEAVE_LAYER_UNCHANGED,
+        .originX         = -5,
+        .originY         = 7,
+        .targetPresentNs = 123456789012345ULL,
+    };
 
     // a stale HAS_ACQUIRE_FENCE without a fence is cleared, not sent as a lie
     auto enc = encode(in, 0);

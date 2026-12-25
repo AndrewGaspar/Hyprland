@@ -58,7 +58,7 @@ std::vector<Gpu::SRenderNode> Gpu::listRenderNodes() {
     return out;
 }
 
-std::string Gpu::loaderDriverGlob(const std::string& kernelDriver) {
+std::string Gpu::loaderDriverGlob(std::string_view kernelDriver) {
     // the Vulkan loader matches VK_LOADER_DRIVERS_SELECT against the driver MANIFEST file name
     // (radeon_icd.json, intel_icd.x86_64.json, nvidia_icd.json, ...)
     if (kernelDriver == "amdgpu" || kernelDriver == "radeon")
@@ -122,7 +122,7 @@ std::vector<std::string> Gpu::nvidiaPciFunctions() {
     std::error_code          ec;
     for (const auto& ENTRY : fs::directory_iterator("/sys/bus/pci/drivers/nvidia", ec)) {
         const auto NAME = ENTRY.path().filename().string();
-        if (NAME.find(':') != std::string::npos && ENTRY.is_symlink(ec))
+        if (NAME.contains(':') && ENTRY.is_symlink(ec))
             out.push_back(NAME);
     }
     return out;

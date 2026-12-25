@@ -244,6 +244,17 @@ std::string CSrSession::createLens() {
     return "";
 }
 
+bool CSrSession::lensRequestedOn() const {
+    return m_lensRequested;
+}
+
+std::optional<bool> CSrSession::lensWantedByService() const {
+    SrBool32 wanted = SR_FALSE;
+    if (!m_lens || SR_FAILED(srLensIsEnabledByPreference(m_lens, &wanted)))
+        return std::nullopt;
+    return wanted == SR_TRUE;
+}
+
 bool CSrSession::hasLens() const {
     return m_lens != nullptr;
 }

@@ -40,7 +40,6 @@
 
 using namespace SrWeave;
 using namespace SrWeave::Proto;
-using Hyprutils::Memory::rc;
 using Hyprutils::Memory::sc;
 
 using Clock = std::chrono::steady_clock;
@@ -121,7 +120,8 @@ static bool parseSize(std::string_view s, uint32_t& w, uint32_t& h) {
     const auto X = s.find('x');
     if (X == std::string_view::npos)
         return false;
-    return std::from_chars(s.data(), s.data() + X, w).ec == std::errc{} && std::from_chars(s.data() + X + 1, s.data() + s.size(), h).ec == std::errc{};
+    const auto W = s.substr(0, X), H = s.substr(X + 1);
+    return std::from_chars(W.data(), W.data() + W.size(), w).ec == std::errc{} && std::from_chars(H.data(), H.data() + H.size(), h).ec == std::errc{};
 }
 
 static void usage() {
@@ -300,7 +300,7 @@ static void writeZoom(cairo_surface_t* src, const std::string& path, int cx, int
     SSurface zoom{cairo_image_surface_create(CAIRO_FORMAT_RGB24, w * scale, h * scale)};
     cairo_t* cr = cairo_create(zoom.s);
     cairo_scale(cr, scale, scale);
-    cairo_set_source_surface(cr, src, -(cx - w / 2), -(cy - h / 2));
+    cairo_set_source_surface(cr, src, -(cx - (w / 2.0)), -(cy - (h / 2.0)));
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
     cairo_paint(cr);
     cairo_destroy(cr);
@@ -330,7 +330,7 @@ static std::vector<std::string> nvidiaTouches(pid_t pid, const std::vector<std::
     while (std::getline(maps, line)) {
         std::string lower = line;
         std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return std::tolower(c); });
-        if (lower.find("nvidia") == std::string::npos && lower.find("nvoptix") == std::string::npos && lower.find("libcuda") == std::string::npos)
+        if (!lower.contains("nvidia") && !lower.contains("nvoptix") && !lower.contains("libcuda"))
             continue;
         const auto SLASH = line.find('/');
         const auto LIB   = SLASH == std::string::npos ? line : line.substr(SLASH);

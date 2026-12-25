@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <bit>
 #include <format>
+#include <utility>
 
 using namespace SrWeave;
 using Hyprutils::Memory::rc;
@@ -77,14 +78,14 @@ std::string CVulkanContext::init(const Gpu::SRenderNode& node) {
 
         VkPhysicalDeviceDrmPropertiesEXT drm{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
         VkPhysicalDeviceIDProperties     ids{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, .pNext = &drm};
-        VkPhysicalDeviceDriverProperties driver{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, .pNext = &ids};
+        VkPhysicalDeviceDriverProperties driver{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, .pNext = &ids, .driverID = VK_DRIVER_ID_MESA_RADV};
         VkPhysicalDeviceProperties2      props{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
         if (!hasExtension(exts, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME))
             ids.pNext = nullptr;
         vkGetPhysicalDeviceProperties2(pd, &props);
 
         seen += std::format(" [{} render {}:{}]", props.properties.deviceName, drm.renderMajor, drm.renderMinor);
-        if (!ids.pNext || !drm.hasRender || drm.renderMajor != node.major || drm.renderMinor != node.minor)
+        if (!ids.pNext || !drm.hasRender || std::cmp_not_equal(drm.renderMajor, node.major) || std::cmp_not_equal(drm.renderMinor, node.minor))
             continue;
 
         for (const char* ext : REQUIRED_DEVICE_EXTENSIONS) {

@@ -28,7 +28,7 @@ namespace SrWeave::Gpu {
     std::vector<SRenderNode> listRenderNodes();
 
     // the Vulkan loader's VK_LOADER_DRIVERS_SELECT glob for a kernel driver, "" when unknown
-    std::string loaderDriverGlob(const std::string& kernelDriver);
+    std::string loaderDriverGlob(std::string_view kernelDriver);
 
     // Restrict the Vulkan loader (and GLVND EGL, should the runtime open EGL) to this node's driver,
     // unless the user already chose. Returns a one-line description of what was set, for the log.

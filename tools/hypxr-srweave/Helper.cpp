@@ -4,7 +4,7 @@
 
 #include <drm_fourcc.h>
 #include <poll.h>
-#include <signal.h>
+#include <csignal>
 #include <sys/signalfd.h>
 #include <unistd.h>
 
@@ -22,11 +22,12 @@ using Hyprutils::Memory::rc;
 using Hyprutils::Memory::sc;
 using Hyprutils::OS::CFileDescriptor;
 
-static constexpr int DISPLAY_POLL_MS   = 100;
-static constexpr int DISPLAY_HINT_S    = 5;
-static constexpr int LOCATION_GRACE_S  = 2;
-static constexpr int FENCE_TIMEOUT_MS  = 2000;
-static constexpr int CPU_FENCE_WAIT_MS = 1000;
+static constexpr int DISPLAY_POLL_MS     = 100;
+static constexpr int DISPLAY_HINT_S      = 5;
+static constexpr int LOCATION_GRACE_S    = 2;
+static constexpr int LENS_CHECK_DELAY_MS = 2000;
+static constexpr int FENCE_TIMEOUT_MS    = 2000;
+static constexpr int CPU_FENCE_WAIT_MS   = 1000;
 
 CHelper::CHelper(SHelperOptions&& opts) : m_opts(std::move(opts)) {
     m_status.renderMajor = m_opts.renderNode.major;
@@ -57,11 +58,11 @@ void CHelper::send(const T& msg) {
     }
 }
 
-void CHelper::fail(uint16_t reason, const std::string& why) {
+void CHelper::fail(uint16_t reason, std::string_view why) {
     Log::line(std::format("FAILED: {}", why));
     m_status.state   = STATE_FAILED;
     m_status.reason  = reason;
-    m_status.message = why.substr(0, MAX_STRING);
+    m_status.message = std::string{why.substr(0, MAX_STRING)};
     m_exitCode       = 2;
     if (!m_helloSeen)
         return; // reported (and the helper exits) when the client says HELLO
@@ -72,7 +73,11 @@ void CHelper::fail(uint16_t reason, const std::string& why) {
 std::string CHelper::createFrames() {
     for (auto& f : m_frames) {
         VkCommandBufferAllocateInfo cai{
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = m_vk.m_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+            .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool        = m_vk.m_pool,
+            .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
         if (vkAllocateCommandBuffers(m_vk.m_device, &cai, &f.cmd) != VK_SUCCESS)
             return "vkAllocateCommandBuffers failed";
         VkFenceCreateInfo fci{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -114,6 +119,21 @@ void CHelper::startup() {
         fail(REASON_RUNTIME, err);
         return;
     }
+
+    // Lens first, before the display wait and the weaver: a respawned helper must withdraw any 3D
+    // request as early as it can, even if a later step fails (docs/openxr/13-stereo-sr.md §6.3).
+    if (m_opts.allowLens) {
+        if (auto err = m_sr.createLens(); !err.empty())
+            Log::line(std::format("lens control unavailable: {}", err));
+        else {
+            m_status.caps |= CAP_LENS;
+            if (auto err2 = m_sr.setLens(false); !err2.empty())
+                Log::line(err2);
+            m_lensCheckAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(LENS_CHECK_DELAY_MS);
+        }
+    } else
+        Log::line("lens control disabled (no --allow-lens): the lens is left exactly as it is");
+
     m_status.state = STATE_WAITING_FOR_DISPLAY;
     m_waitStart    = std::chrono::steady_clock::now();
     tryBecomeReady();
@@ -155,18 +175,6 @@ void CHelper::tryBecomeReady() {
                               (m_status.caps & CAP_TARGET_TIME) ? "absolute" : "per-frame latency fallback", (m_status.caps & CAP_LATE_LATCH) ? "on" : "off",
                               (m_status.caps & CAP_COMPOSE) ? "available" : "unavailable"));
 
-        if (m_opts.allowLens) {
-            if (auto err = m_sr.createLens(); !err.empty())
-                Log::line(std::format("lens control unavailable: {}", err));
-            else {
-                m_status.caps |= CAP_LENS;
-                // a (re)started helper holds no 3D request until the compositor asks for one
-                if (auto err2 = m_sr.setLens(false); !err2.empty())
-                    Log::line(err2);
-            }
-        } else
-            Log::line("lens control disabled (no --allow-lens): the lens is left exactly as it is");
-
         if (m_opts.simulatedViewer) {
             if (auto err = m_sr.setSimulatedViewer(m_opts.simulatedViewer); !err.empty())
                 Log::line(err);
@@ -186,6 +194,28 @@ void CHelper::tryBecomeReady() {
         sendStatus();
         sendFormats();
     }
+}
+
+// The evidence for "a dead helper's 3D request died with it": this helper withdrew its own
+// request at start; if the service still wants 3D two seconds later, some other instance holds a
+// request — after a crash, possibly the dead helper's orphan. Logged once, and surfaced in STATUS.
+void CHelper::checkLensRelease() {
+    if (!m_lensCheckAt || std::chrono::steady_clock::now() < *m_lensCheckAt)
+        return;
+    m_lensCheckAt.reset();
+    const auto WANTED = m_sr.lensWantedByService();
+    if (!WANTED) {
+        Log::line("lens preference check: the service did not answer (srLensIsEnabledByPreference)");
+        return;
+    }
+    if (*WANTED && !m_sr.lensRequestedOn()) {
+        m_status.message = "another SR client (or a dead helper's orphaned request) still holds the lens in 3D";
+        Log::line(std::format("lens preference check: the service STILL WANTS 3D although this helper withdrew its request: {}", m_status.message));
+        if (m_helloSeen)
+            sendStatus();
+        return;
+    }
+    Log::line(std::format("lens preference check: the service wants the lens {} (this helper requested {})", *WANTED ? "ON" : "OFF", m_sr.lensRequestedOn() ? "ON" : "OFF"));
 }
 
 void CHelper::sendStatus() {
@@ -493,8 +523,12 @@ int CHelper::run() {
             pollfd{.fd = m_signalFd.get(), .events = POLLIN, .revents = 0},
             pollfd{.fd = m_sr.eventFd(), .events = POLLIN, .revents = 0},
         };
-        const int TIMEOUT = m_status.state == STATE_WAITING_FOR_DISPLAY ? DISPLAY_POLL_MS : -1;
-        const int N       = poll(fds.data(), fds[2].fd >= 0 ? 3 : 2, TIMEOUT);
+        int TIMEOUT = m_status.state == STATE_WAITING_FOR_DISPLAY ? DISPLAY_POLL_MS : -1;
+        if (m_lensCheckAt) {
+            const auto LEFT = std::chrono::duration_cast<std::chrono::milliseconds>(*m_lensCheckAt - std::chrono::steady_clock::now()).count();
+            TIMEOUT         = std::max<int>(0, TIMEOUT < 0 ? sc<int>(LEFT) : std::min<int>(TIMEOUT, sc<int>(LEFT)));
+        }
+        const int N = poll(fds.data(), fds[2].fd >= 0 ? 3 : 2, TIMEOUT);
         if (N < 0 && errno != EINTR) {
             Log::line(std::format("poll: {}", std::strerror(errno)));
             m_exitCode = 1;
@@ -520,6 +554,7 @@ int CHelper::run() {
         }
 
         tryBecomeReady();
+        checkLensRelease();
 
         if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             // drain everything queued before going back to poll
