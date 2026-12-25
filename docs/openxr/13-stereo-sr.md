@@ -380,7 +380,7 @@ render node). Before **any** Vulkan or SR call the helper:
 Verification is in the self-test: it lists the helper's `/proc/<pid>/maps` and `/proc/<pid>/fd`
 while it runs and fails if any NVIDIA library or `/dev/nvidia*` node is present (it reads only those
 files and `/sys/bus/pci/devices/*/power/runtime_status`, never nvidia-smi or `/proc/driver/nvidia`).
-Measured result: §11.
+Measured result: §12.
 
 ## 10. Test plan
 
@@ -442,4 +442,69 @@ Integration (Phase C):
 
 ## 12. Phase B results
 
-Filled in by the Phase B self-test runs (see the commit that adds this section).
+Measured 2026-12-25 on the development box (Radeon 890M / RADV, renderD129; LeiaSR runtime
+1.39.2+0.498e2c9156; Odyssey 3D on DP-4 over HDMI at 60 Hz). Both outputs were asleep (DPMS off)
+during the runs, which turned up finding 1. Command:
+`build-debug/tools/hypxr-srweave/hypxr-srweave-selftest [--input WxH] [--linear] [--tracked] --frames 300 --tag NAME`;
+artefacts (`input-*.png`, `woven-*.png`, `woven-zoom-*.png`, `report-*.txt`, `helper-*.log`) in
+`~/.cache/hypxrland-logs/odyssey3d/srweave-test/`.
+
+Findings that change the design:
+
+1. **`srInitialize` must come before display readiness, and readiness must not require a
+   location.** An instance that has not called `srInitialize` never reports a valid display (which is
+   why Leia's own `vulkan_weaving_linux` printed "SR display not ready after 2 s" on this box). The
+   helper now calls it right after creating the system monitor; creating the weaver afterwards works.
+   With every output in DPMS off, the display is valid (native 3840x2160, 59.7x33.6 cm) but
+   `srDisplayGetLocation` is empty and `srEnumerateDisplays` returns no displays, so product code and
+   connector are empty too. Under external routing the location is only a cross-check, so the helper
+   accepts "valid, no location" after a 2 s grace period and logs it. **Phase C consequence:** the
+   compositor cannot rely on `STATUS.connector` to identify the SR output while it is asleep; match on
+   the monitor rule (`stereo:sr`) plus native resolution, and treat a later connector report that
+   disagrees as an error.
+2. **Tracking loss = left view, automatically.** With no simulated viewer and nobody tracked
+   (tracking `LOST`), the weaver's default loss mode writes the left view unwoven (test block 100 %
+   pure red). That is the right 2D fallback for a desktop, and it means the helper never has to
+   special-case tracking loss. Keep the default loss mode (not `MANUAL`).
+3. **`srWeaverSetTargetTime` is unavailable on Linux** (as the headers say): `CAP_TARGET_TIME` is
+   off and the helper uses per-frame `srWeaverSetLatency`. `srWeaverGetLatency` then reports the
+   horizon set (≈16.6 ms for a +16.7 ms target), so the fallback works. Late latching
+   (`srWeaverWeaveSubmittedVulkan`) is on.
+
+Self-test results (300 frames each, 60 Hz pacing, one frame in flight, simulated viewer at
+(0, 0, 700) mm, IPD 63 mm, output 3840x2160 XRGB8888):
+
+| input | modifier | send→WEAVE_DONE p50 / p95 / max | send→release fence p50 / p95 / max | helper CPU p50 / p95 |
+| --- | --- | --- | --- | --- |
+| 7680x2160 | AMD tiled `0x0200000010437b04` (3 planes) | 247 / 853 / 1945 µs | 1903 / 2708 / 3417 µs | 137 / 403 µs |
+| 7680x2160 | LINEAR | 325 / 756 / 1603 µs | 2207 / 3994 / 4583 µs | 190 / 375 µs |
+| 3840x2160 | tiled | 229 / 757 / 2876 µs | 1752 / 2196 / 4371 µs | 119 / 411 µs |
+| 3840x2160 | LINEAR | 262 / 692 / 1340 µs | 1908 / 2594 / 3222 µs | 143 / 331 µs |
+| 3840x1080 | tiled | 245 / 720 / 1771 µs | 1855 / 2694 / 3104 µs | 138 / 378 µs |
+| 3840x1080 | LINEAR | 259 / 907 / 1239 µs | 1958 / 2749 / 3201 µs | 140 / 455 µs |
+
+- **Woven, verified:** every simulated-viewer run classifies the pure red/blue block as 12 % red-only,
+  12 % blue-only, 40.6 % red+blue, 33 % dark: a slanted per-subpixel interleave (see
+  `woven-zoom-first.png`). A passthrough would be 100 % red (finding 2 is exactly that).
+- **Cost:** the GPU weave of a 4K panel is ≈1.8–2.2 ms end to end on the 890M, almost independent of
+  the input size (the weaver samples the input once per output subpixel). The input size is a
+  quality decision, not a cost one: the full-resolution 7680x2160 pack costs ≈0.15 ms more than
+  3840x1080. Tiled vs LINEAR is a wash for the weave itself; tiled stays preferred for the
+  compositor's own pack/composite passes. All three AMD-modifier imports used 3 planes (DCC), so
+  multi-plane import from one dma-buf works.
+- **IPC:** a WEAVE round trip (sendmsg → helper → WEAVE_DONE with an exported sync_file) is
+  ≈0.25 ms p50, under 1 ms p95; the compositor never waits on it in the C1 design.
+- **sync_file:** RADV imports the acquire fence as a temporary semaphore and exports the release
+  semaphore (`CAP_SYNC_FD_IMPORT|EXPORT`); every frame carried a release fence that signalled.
+- **NVIDIA guard: clean.** Neither the helper nor the self-test mapped any NVIDIA library or opened
+  `/dev/nvidia*`, `renderD128` or `card1` (`VK_LOADER_DRIVERS_SELECT=*radeon*` set by the helper).
+  The dGPU's `runtime_status` read `active` before and after every run, as it already did before
+  Phase B, so it cannot prove "not woken"; the maps/fd check is the real evidence.
+- **Lens:** untouched. The helper ran without `--allow-lens` (no lens handle exists), and lens state
+  stays `UNKNOWN` without a lens handle because no LENS events arrived. `--lens` (SET_LENS) is
+  implemented but was not exercised: the panel was asleep and the task forbids toggling it
+  unattended. That and the crash-releases-lens question (§11 item 2) remain for T7.
+- **Failure paths checked:** a non-SEQPACKET `--fd` and a non-DRM `--render-node` are refused with
+  exit 64 before any Vulkan or SR call. While the display is not valid the helper reports
+  `WAITING_FOR_DISPLAY` and, after 5 s, logs the XDG_CACHE_HOME/device-store hint.
+- **Not measured:** weave cost at 165 Hz over DP; panel image quality with the lens on (T7).
