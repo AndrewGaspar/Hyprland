@@ -154,6 +154,15 @@ CWeaveController::CWeaveController(PHLMONITOR monitor) : m_monitor(monitor) {
         nullptr);
     g_pEventLoopManager->addTimer(m_spawnTimer);
 
+    // a dark output renders no frames, so the per-frame debounce cannot switch the lens off
+    m_dpmsListener = monitor->m_events.dpmsChanged.listen([this] {
+        const auto MON = m_monitor.lock();
+        if (!MON || MON->m_dpmsStatus || !m_state.suspend())
+            return;
+        LOG(Log::DEBUG, "{}: lens OFF (output dark)", tag());
+        send(SSetLens{.want = LENS_OFF});
+    });
+
     LOG(Log::DEBUG, "{}: stereo:sr enabled, starting the weave helper", tag());
     spawn();
 }
@@ -601,6 +610,17 @@ bool CWeaveController::beginFrame(bool want3D) {
     }
 
     m_frameWeaves = m_state.beginFrame(NOW, want3D, canWeave());
+
+    // a woven frame is only good for the moment it was woven for: once weaving stops, finished
+    // outputs go back to the ring so the next 3D session cannot open on a stale one
+    if (!m_frameWeaves) {
+        for (auto& s : m_outputs) {
+            if (s.state == SLOT_READY || (s.state == SLOT_DONE && fenceSignalled(s.fence))) {
+                s.state = SLOT_FREE;
+                s.fence.reset();
+            }
+        }
+    }
     return m_frameWeaves;
 }
 

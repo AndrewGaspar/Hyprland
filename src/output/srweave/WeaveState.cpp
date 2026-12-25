@@ -76,6 +76,15 @@ void CWeaveState::onLost(int64_t nowMs) {
     m_sentAt.clear();
 }
 
+bool CWeaveState::suspend() {
+    const bool WASON = m_lensOn;
+    m_weaving        = false;
+    m_lensOn         = false;
+    m_haveWant       = false;
+    m_haveUnwant     = false;
+    return WASON;
+}
+
 void CWeaveState::disable() {
     m_phase      = HELPER_DISABLED;
     m_weaving    = false;

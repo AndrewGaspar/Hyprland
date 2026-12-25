@@ -11,6 +11,7 @@
 
 #include "../../helpers/memory/Memory.hpp"
 #include "../../desktop/DesktopTypes.hpp"
+#include "../../helpers/signal/Signal.hpp"
 
 #include <array>
 #include <optional>
@@ -127,6 +128,7 @@ namespace SrWeave {
         wl_event_source*               m_pidfdSource  = nullptr;
         std::string                    m_stderrPartial;
         SP<CEventLoopTimer>            m_spawnTimer;
+        CHyprSignalListener            m_dpmsListener;
         uint32_t                       m_seq           = 0;
         bool                           m_reportedSpawn = false;
         std::string                    m_lastLoss;

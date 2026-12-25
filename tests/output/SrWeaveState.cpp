@@ -215,3 +215,21 @@ TEST(SrWeavePaneSize, OverrideAndCaps) {
     EXPECT_EQ(ODD.width % 2, 0);
     EXPECT_EQ(ODD.height % 2, 0);
 }
+
+TEST(SrWeaveState, SuspendDropsTheLensWithoutAFrame) {
+    auto s = readyState();
+    EXPECT_TRUE(frames(s, 0, 400, true));
+    EXPECT_EQ(s.endFrame(true), LENS_CMD_ON);
+    ASSERT_TRUE(s.lensOnRequested());
+
+    // DPMS off: no frames, so the off delay could never run — the lens goes now
+    EXPECT_TRUE(s.suspend());
+    EXPECT_FALSE(s.weaving());
+    EXPECT_FALSE(s.lensOnRequested());
+    EXPECT_FALSE(s.suspend()); // nothing left to withdraw
+
+    // back on: the full on delay again, no carried-over want
+    EXPECT_FALSE(s.beginFrame(10000, true, true));
+    EXPECT_FALSE(s.beginFrame(10249, true, true));
+    EXPECT_TRUE(s.beginFrame(10250, true, true));
+}

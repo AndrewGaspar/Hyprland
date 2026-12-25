@@ -65,8 +65,11 @@ namespace SrWeave {
         // follows the picture, never leads it: ON only once a woven frame is on screen, OFF only
         // once a 2D frame is.
         eLensCommand endFrame(bool presentedWoven);
-        bool         weaving() const;
-        bool         lensOnRequested() const;
+        // the output went dark (DPMS off): no frame will come to run the off delay, so stop now.
+        // Returns whether a lens request is still standing and must be withdrawn.
+        bool suspend();
+        bool weaving() const;
+        bool lensOnRequested() const;
         // a debounce timer is running: the caller should keep frames coming until it settles
         bool transitionPending() const;
 
