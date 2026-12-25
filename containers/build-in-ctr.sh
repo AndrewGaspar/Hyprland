@@ -71,6 +71,12 @@ mapfile -t HYPRTESTER_CLIENTS < <(sed -nE 's/^[[:space:]]*clientNew\("([^"]+)".*
 echo "==> Building targets: Hyprland hyprtester ${HYPRTESTER_CLIENTS[*]}"
 cmake --build "$BUILD" --target Hyprland hyprtester "${HYPRTESTER_CLIENTS[@]}" -j"$JOBS"
 
+# stereo:sr's fake weave helper (tools/hypxr-srweave/fake): hyprtester's stereoSrFakeHelperLifecycle
+# spawns it through the compositor and SKIPs without it. The target exists whenever hyprutils and
+# libdrm are found (no LeiaSR SDK needed), so a failure here is loud rather than a silent skip.
+echo "==> Building hypxr-srweave-fake"
+cmake --build "$BUILD" --target hypxr-srweave-fake -j"$JOBS"
+
 echo "==> Building vendored Monado into $BUILD/monado (redirected out of read-only source)"
 MONADO_BUILD="$BUILD/monado" EIGEN_BUILD="$BUILD/eigen" bash "$SRC/scripts/build-monado.sh"
 

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -1802,4 +1803,122 @@ TEST_CASE(stereoTagDispatch) {
 
     NLog::log("{}Not on the allowlist: still the upstream note", Colors::YELLOW);
     EXPECT_CONTAINS(getFromSocket("/dispatch pin active"), "your syntax might need to be updated");
+}
+
+// stereoSrFakeHelperLifecycle — the compositor side of `stereo:sr` (docs/openxr/13-stereo-sr.md
+// §13), driven by tools/hypxr-srweave/fake instead of the LeiaSR helper: the same protocol, no SR
+// runtime, no GPU work (its "woven" output is whatever the buffer held, so nothing here looks at
+// pixels). What it pins: the rule spawns exactly one helper; the output keeps mono geometry; stereo
+// content switches weaving and the lens request on; a helper that dies takes the output back to 2D
+// and is respawned at once, a second loss in a row backs off; content leaving switches the lens off
+// only after the off delay; removing the output ends the helper.
+TEST_CASE(stereoSrFakeHelperLifecycle) {
+    constexpr const char* SR_MON = "HYPRTEST-SR";
+    const std::string     FAKE   = binaryDir + "/../tools/hypxr-srweave/hypxr-srweave-fake";
+    if (access(FAKE.c_str(), X_OK) != 0) {
+        NLog::log("{}{} not built: skipping the stereo:sr lifecycle case", Colors::YELLOW, FAKE);
+        return;
+    }
+
+    const auto exeOf = [](const std::string& pid) -> std::string {
+        std::error_code ec;
+        const auto      P = std::filesystem::read_symlink("/proc/" + pid + "/exe", ec);
+        return ec ? "" : P.string();
+    };
+    const auto fakeAlive = [&](const std::string& pid) { return !pid.empty() && pid != "-1" && exeOf(pid) == std::filesystem::canonical(FAKE).string(); };
+    // the only processes this case signals: a pid the monitor reports, verified to be the fake
+    const auto killFake = [&](const std::string& pid) {
+        if (!fakeAlive(pid))
+            return false;
+        return kill(std::stoi(pid), SIGKILL) == 0;
+    };
+
+    // waitForMonitorField's force_renderer_reload nudge re-applies monitor rules; the controller's
+    // state must be observed without it (a weaving output repaints every frame by itself)
+    const auto srWait = [&](const std::string& key, const std::string& want, int seconds = 8) {
+        for (int i = 0; i < seconds * 10; ++i) {
+            if (monitorField(SR_MON, key) == want)
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        NLog::log("{}{} stayed '{}' (wanted '{}')", Colors::YELLOW, key, monitorField(SR_MON, key), want);
+        return false;
+    };
+
+    getFromSocket(std::format("/output remove {}", SR_MON));
+    OK(getFromSocket(std::format("/eval hl.config({{ stereo_sr = {{ helper = '{}', lens_on_delay_ms = 100, lens_off_delay_ms = 800 }} }})", FAKE)));
+    OK(declareMonitor(SR_MON, CONTROL_MODE, "sr"));
+    OK(getFromSocket(std::format("/output create headless {}", SR_MON)));
+
+    CScopeGuard guard = {[&]() {
+        Tests::killAllWindows();
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        getFromSocket("/eval hl.config({ stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500 } })");
+    }};
+
+    ASSERT(waitForMonitorPresent(SR_MON, true), true);
+    // the fake reports a 1920x1080 panel: the output's native mode, so the controller may weave
+    ASSERT(srWait("srHelper", "ready"), true);
+    EXPECT(monitorField(SR_MON, "stereo"), std::string("sr"));
+    EXPECT(monitorField(SR_MON, "width"), std::string("1920"));
+    EXPECT(monitorField(SR_MON, "srPanel"), std::string("1920x1080"));
+    const auto PID1 = monitorField(SR_MON, "srHelperPid");
+    ASSERT(fakeAlive(PID1), true);
+    EXPECT(monitorField(SR_MON, "srWeaving"), std::string("false"));
+    EXPECT(monitorField(SR_MON, "srLensRequested"), std::string("false"));
+
+    OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
+    OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+    const int     WINDOWS_BEFORE = Tests::windowCount();
+    SWindowClient client;
+    ASSERT(client.waitForWindow(WINDOWS_BEFORE), true);
+    Tests::sync();
+
+    ASSERT(srWait("srWeaving", "true"), true);
+    ASSERT(srWait("srLensRequested", "true"), true);
+    // the fake honours --allow-lens, which only the compositor passes
+    ASSERT(srWait("srLens", "on"), true);
+    EXPECT(monitorField(SR_MON, "width"), std::string("1920"));
+
+    // a crash: 2D, and (first loss) an immediate respawn that weaves again
+    ASSERT(killFake(PID1), true);
+    std::string pid2;
+    for (int i = 0; i < 50 && (pid2.empty() || pid2 == PID1 || pid2 == "-1"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        pid2 = monitorField(SR_MON, "srHelperPid");
+    }
+    ASSERT(fakeAlive(pid2), true);
+    EXPECT(monitorField(SR_MON, "srLosses"), std::string("1"));
+    ASSERT(srWait("srWeaving", "true"), true);
+    ASSERT(srWait("srLensRequested", "true"), true);
+
+    // a second loss in a row: back off (1 s), showing 2D meanwhile
+    ASSERT(killFake(pid2), true);
+    ASSERT(srWait("srHelper", "backoff", 2), true);
+    EXPECT(monitorField(SR_MON, "srWeaving"), std::string("false"));
+    EXPECT(monitorField(SR_MON, "srLensRequested"), std::string("false"));
+    ASSERT(srWait("srHelper", "ready", 5), true);
+    const auto PID3 = monitorField(SR_MON, "srHelperPid");
+    ASSERT(fakeAlive(PID3), true);
+    ASSERT(srWait("srWeaving", "true"), true);
+
+    // content gone: still 3D for the off delay, then 2D and the lens off
+    Tests::killAllWindows();
+    Tests::waitUntilWindowsN(0);
+    const auto GONE = std::chrono::steady_clock::now();
+    ASSERT(srWait("srLensRequested", "false", 5), true);
+    const auto HELD = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - GONE).count();
+    EXPECT(HELD >= 600, true);
+    ASSERT(srWait("srLens", "off"), true);
+    EXPECT(monitorField(SR_MON, "srWeaving"), std::string("false"));
+
+    // the output goes: so does its helper
+    getFromSocket(std::format("/output remove {}", SR_MON));
+    ASSERT(waitForMonitorPresent(SR_MON, false), true);
+    bool exited = false;
+    for (int i = 0; i < 30 && !exited; ++i) {
+        exited = !fakeAlive(PID3);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT(exited, true);
 }

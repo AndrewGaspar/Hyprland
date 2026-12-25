@@ -12,6 +12,18 @@ find_package(Vulkan QUIET)
 pkg_check_modules(srweave_deps QUIET IMPORTED_TARGET hyprutils libdrm)
 pkg_check_modules(srweave_test_deps QUIET IMPORTED_TARGET gbm cairo)
 
+# hypxr-srweave-fake speaks the protocol without LeiaSR or a GPU, for exercising the compositor's
+# stereo:sr controller in a headless test compositor (docs/openxr/13-stereo-sr.md §13). Not installed.
+if(srweave_deps_FOUND)
+  add_executable(hypxr-srweave-fake
+      fake/FakeHelper.cpp
+      ${CMAKE_SOURCE_DIR}/src/output/srweave/Protocol.cpp
+      ${CMAKE_SOURCE_DIR}/src/output/srweave/Transport.cpp)
+  target_include_directories(hypxr-srweave-fake PRIVATE ${CMAKE_SOURCE_DIR}/src/output/srweave)
+  target_link_libraries(hypxr-srweave-fake PRIVATE PkgConfig::srweave_deps)
+  set_target_properties(hypxr-srweave-fake PROPERTIES CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON)
+endif()
+
 if(NOT srSDK_FOUND)
   message(STATUS "hypxr-srweave: srSDK not found, the LeiaSR weave helper is not built (stereo:sr will fall back to 2D)")
   return()
