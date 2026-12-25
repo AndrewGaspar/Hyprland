@@ -233,3 +233,20 @@ TEST(SrWeaveState, SuspendDropsTheLensWithoutAFrame) {
     EXPECT_FALSE(s.beginFrame(10249, true, true));
     EXPECT_TRUE(s.beginFrame(10250, true, true));
 }
+
+TEST(SrWeaveCapture, ModeFollowsTheConfigAndThePicture) {
+    EXPECT_EQ(captureModeFor(0, true), CAPTURE_2D);
+    EXPECT_EQ(captureModeFor(0, false), CAPTURE_2D);
+    EXPECT_EQ(captureModeFor(1, true), CAPTURE_SBS);
+    EXPECT_EQ(captureModeFor(1, false), CAPTURE_SBS); // the panes exist whether or not a weave is on screen
+    EXPECT_EQ(captureModeFor(2, true), CAPTURE_WOVEN);
+    EXPECT_EQ(captureModeFor(2, false), CAPTURE_2D); // no woven image yet: the screen shows pane 0, so does the capture
+    EXPECT_EQ(captureModeFor(-1, true), CAPTURE_2D);
+    EXPECT_EQ(captureModeFor(3, true), CAPTURE_2D);
+}
+
+TEST(SrWeaveCapture, OnlyThe2DPictureMayBeUpdatedByDamage) {
+    EXPECT_FALSE(captureNeedsFullRefresh(CAPTURE_2D));
+    EXPECT_TRUE(captureNeedsFullRefresh(CAPTURE_SBS));
+    EXPECT_TRUE(captureNeedsFullRefresh(CAPTURE_WOVEN));
+}

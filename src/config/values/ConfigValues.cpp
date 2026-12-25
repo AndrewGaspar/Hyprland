@@ -853,6 +853,10 @@ std::vector<SP<IValue>> Values::getConfigValues() {
         MS<Int>("stereo_sr:lens_off_delay_ms", "how long stereo content must be gone before a stereo:sr panel switches back to 2D", 1500, {.min = 0, .max = 60000}),
         MS<Float>("stereo_sr:view_scale", "per-eye resolution of the weave input as a fraction of the panel (0 = the runtime's recommendation, 1920x1080 per eye on a 4K panel)",
                   0.0, {.min = 0, .max = 1}),
+        MS<Int>("stereo_sr:capture",
+                "what screenshots, screen sharing and mirrors of a stereo:sr panel get while it shows 3D: 2d (the left eye, what a 2D screen shows), sbs (half side-by-side: "
+                "left eye in the left half, right eye in the right half) or woven (the lenticular image the panel scans out)",
+                0, {.min = 0, .max = 2, .map = OptionMap{{"2d", 0}, {"sbs", 1}, {"woven", 2}}}),
 
         /*
          * openxr:

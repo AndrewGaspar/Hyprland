@@ -106,4 +106,22 @@ namespace SrWeave {
         bool operator==(const SPaneSize&) const = default;
     };
     SPaneSize paneSizeFor(int panelW, int panelH, int recTexW, int recTexH, float viewScale);
+
+    // What output captures (screencopy, image-copy-capture, XDPH screen sharing) and mirrors of a
+    // weaving monitor get: `stereo_sr:capture` (docs/openxr/13-stereo-sr.md §13.6). Every value
+    // keeps the monitor's own size, format and transform, which is what the capture protocols
+    // advertised before the panel went 3D.
+    enum eCaptureMode : uint8_t {
+        CAPTURE_2D = 0, // the left eye's composite: what a 2D screen would show, and what 2D frames give
+        CAPTURE_SBS,    // half side-by-side: the left eye squeezed into the left half, the right eye the right half
+        CAPTURE_WOVEN,  // the lenticular image exactly as scanned out
+    };
+
+    // The capture one weaving frame produces, from the configured value and whether this frame
+    // presents a woven image: a frame that shows pane 0 instead (the helper has not finished one
+    // yet) captures pane 0 under `woven` as well. Out-of-range values capture 2D.
+    eCaptureMode captureModeFor(int64_t configured, bool presentsWoven);
+    // A capture buffer holding anything but the 2D picture must be rewritten whole by the next
+    // frame, whatever that frame's damage: a 2D frame after it only redraws what changed.
+    bool captureNeedsFullRefresh(eCaptureMode mode);
 }

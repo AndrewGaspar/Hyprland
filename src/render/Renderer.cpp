@@ -2595,8 +2595,10 @@ void IHyprRenderer::finishStereoPane(CRenderContext& ctx, PHLMONITOR pMonitor) {
     ctx.m_data.mainFB = PANEFB; // blur samples the composite so far, and that is now this pane's
 
     // begin() attaches the unmodified-copy mirror to whatever it made mainFB; follow it, so the
-    // mirror/screencopy texture ends up holding the LAST pane, matching saveBufferForMirror()
-    if UNLIKELY (pMonitor->needsUnmodifiedCopy() && !ctx.m_gl.fakeFrame) {
+    // mirror/screencopy texture ends up holding the LAST pane, matching saveBufferForMirror().
+    // stereo:sr captures the left eye instead (CHyprOpenGLImpl::saveStereoSrMirror), so there the
+    // copy stays on pane 0, the mainFB begin() attached it to.
+    if UNLIKELY (pMonitor->needsUnmodifiedCopy() && !ctx.m_gl.fakeFrame && !Monitor::Stereo::weavesOffscreen(pMonitor->m_stereoMode)) {
         if (!pMonitor->resources()->m_mirrorTex)
             pMonitor->resources()->enableMirror();
         PANEFB->enableMirror(pMonitor->resources()->m_mirrorTex);
