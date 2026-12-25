@@ -20,6 +20,8 @@
 #include <hyprutils/string/String.hpp>
 #include <hyprutils/string/VarList.hpp>
 
+#include <array>
+
 using namespace Config;
 using namespace Config::Lua;
 using namespace Config::Lua::Bindings;
@@ -29,7 +31,6 @@ extern "C" {
 #include <lua.h>
 #include <lauxlib.h>
 #include <xkbcommon/xkbcommon.h>
-#include <array>
 }
 
 static std::expected<std::vector<std::string>, std::string> parseKeyString(std::string_view value) {
