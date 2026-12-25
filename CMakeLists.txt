@@ -767,6 +767,12 @@ protocolwayland()
 add_subdirectory(hyprctl)
 add_subdirectory(start)
 
+# stereo:sr weave helper; builds itself only when the LeiaSR SDK (srSDK) is found
+option(WITH_SRWEAVE "Build the LeiaSR weave helper (hypxr-srweave) when srSDK is found" ON)
+if(WITH_SRWEAVE)
+  add_subdirectory(tools/hypxr-srweave)
+endif()
+
 if(NO_HYPRPM)
   message(STATUS "hyprpm is disabled")
 else()
