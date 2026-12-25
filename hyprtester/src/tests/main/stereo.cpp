@@ -1922,3 +1922,184 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     }
     EXPECT(exited, true);
 }
+
+// stereoSrCaptureIsNotWoven — what a monitor capture of a WEAVING stereo:sr panel holds
+// (docs/openxr/13-stereo-sr.md §13.6). The fake helper runs in `pattern` mode: it paints every
+// woven output it accepts with 1-pixel columns of alternating colour, so a capture that read the
+// scanout would show stripes. A window painted with four distinct quadrants and tagged `stereo sbs`
+// tells the eyes apart: the left eye stretches the buffer's left half across the box (top-left ==
+// top-right == the buffer's top-left colour), the right eye its right half (a different colour).
+//
+// Pins, in order: a 2D frame captures the left eye; a WEAVING frame captures the same left eye at
+// the monitor's own size (not the right eye left in the last composite, not the weave); `woven`
+// captures exactly the stripes the panel scans out; `sbs` captures both eyes squeezed side by side;
+// going back to 2D after a woven capture leaves no stripes behind.
+TEST_CASE(stereoSrCaptureIsNotWoven) {
+    constexpr const char* SR_MON = "HYPRTEST-SR";
+    const std::string     FAKE   = binaryDir + "/../tools/hypxr-srweave/hypxr-srweave-fake";
+    if (access(FAKE.c_str(), X_OK) != 0) {
+        NLog::log("{}{} not built: skipping the stereo:sr capture case", Colors::YELLOW, FAKE);
+        return;
+    }
+
+    const auto exeOf = [](const std::string& pid) -> std::string {
+        std::error_code ec;
+        const auto      P = std::filesystem::read_symlink("/proc/" + pid + "/exe", ec);
+        return ec ? "" : P.string();
+    };
+    const auto fakeAlive = [&](const std::string& pid) { return !pid.empty() && pid != "-1" && exeOf(pid) == std::filesystem::canonical(FAKE).string(); };
+    const auto srWait    = [&](const std::string& key, const std::string& want, int seconds = 8) {
+        for (int i = 0; i < seconds * 10; ++i) {
+            if (monitorField(SR_MON, key) == want)
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        NLog::log("{}{} stayed '{}' (wanted '{}')", Colors::YELLOW, key, monitorField(SR_MON, key), want);
+        return false;
+    };
+    const auto setCapture = [&](const char* mode) { return getFromSocket(std::format("/eval hl.config({{ stereo_sr = {{ capture = '{}' }} }})", mode)); };
+
+    getFromSocket(std::format("/output remove {}", SR_MON));
+    // the helper inherits the compositor's environment
+    OK(getFromSocket("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', 'pattern')"));
+    // a 10 s on delay holds the window in 2D for the reference capture
+    OK(getFromSocket(std::format("/eval hl.config({{ stereo_sr = {{ helper = '{}', lens_on_delay_ms = 10000, lens_off_delay_ms = 800, capture = '2d' }} }})", FAKE)));
+    OK(declareMonitor(SR_MON, CONTROL_MODE, "sr"));
+    OK(getFromSocket(std::format("/output create headless {}", SR_MON)));
+
+    CScopeGuard guard = {[&]() {
+        // on failure: the controller's and the fake's view of the run (the fake's stderr is logged)
+        std::istringstream log(this->failed ? readHyprlandLog() : std::string{});
+        for (std::string line; std::getline(log, line);) {
+            if (line.contains("stereo:sr") || line.contains("fake helper"))
+                NLog::log("{}  log: {}", Colors::YELLOW, line);
+        }
+        Tests::killAllWindows();
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        getFromSocket("/eval hl.config({ stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, capture = '2d' } })");
+        getFromSocket("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', '')");
+    }};
+
+    ASSERT(waitForMonitorPresent(SR_MON, true), true);
+    ASSERT(srWait("srHelper", "ready"), true);
+
+    OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
+    OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+    const int     WINDOWS_BEFORE = Tests::windowCount();
+    SWindowClient client({"--paint"});
+    ASSERT(client.waitForWindow(WINDOWS_BEFORE), true);
+    Tests::sync();
+
+    // monitor-local probe points: the window's four quadrant centres, then three adjacent pixels in
+    // its top-left quadrant (flat in any 2D picture, alternating in the woven stripes)
+    const auto BOX = activeWindowBox();
+    ASSERT(BOX.w > 8 && BOX.h > 8, true);
+    const int                              MX = intOf(monitorField(SR_MON, "x")), MY = intOf(monitorField(SR_MON, "y"));
+    const int                              MW = intOf(monitorField(SR_MON, "width"));
+    const int                              LX = BOX.x - MX + (BOX.w / 4), RX = BOX.x - MX + (3 * BOX.w / 4);
+    const int                              TY = BOX.y - MY + (BOX.h / 4), BY = BOX.y - MY + (3 * BOX.h / 4);
+    const std::vector<std::pair<int, int>> POINTS = {{LX, TY}, {RX, TY}, {LX, BY}, {RX, BY}, {LX, TY}, {LX + 1, TY}, {LX + 2, TY}};
+
+    const auto                             probe = [&](const std::vector<std::pair<int, int>>& points) {
+        const auto               DUMP = screencopyProbe(SR_MON, points);
+        std::vector<std::string> colours;
+        for (size_t i = 0; i < points.size(); ++i) {
+            colours.push_back(probedColour(DUMP, i));
+        }
+        NLog::log("{}capture of {}: {}", Colors::YELLOW, SR_MON, DUMP);
+        if (!DUMP.contains(std::format("size {}x1080 ", MW)))
+            colours.clear();
+        return colours;
+    };
+
+    // 2D reference: the left eye, cropped by the per-window stereo producer
+    std::vector<std::string> ref;
+    for (int i = 0; i < 20; ++i) {
+        ref = probe(POINTS);
+        if (ref.size() == POINTS.size() && !ref[0].empty() && ref[0] == ref[1] && ref[0] != ref[2])
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    ASSERT(ref.size(), POINTS.size());
+    EXPECT(monitorField(SR_MON, "srWeaving"), std::string("false"));
+    ASSERT(ref[0] == ref[1] && ref[2] == ref[3] && ref[0] != ref[2], true); // "aacc": the left half of the buffer
+    EXPECT(ref[4] == ref[5] && ref[5] == ref[6], true);
+
+    // weave: a 0 ms on delay applies on the next frame
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { lens_on_delay_ms = 0 } })"));
+    ASSERT(srWait("srWeaving", "true"), true);
+    // the lens follows the picture: ON means a woven frame has been presented
+    ASSERT(srWait("srLens", "on"), true);
+
+    // 1. woven: the stripes the panel scans out — proof that the 2D result below is not vacuous
+    OK(setCapture("woven"));
+    std::vector<std::string> woven;
+    for (int i = 0; i < 20; ++i) {
+        woven = probe(POINTS);
+        if (woven.size() == POINTS.size() && woven[4] != woven[5])
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT(woven.size(), POINTS.size());
+    EXPECT(woven[4] != woven[5], true);
+    EXPECT(woven[4], woven[6]);
+
+    // 2. 2d (the default): the left eye, as in 2D, at the monitor's size
+    OK(setCapture("2d"));
+    std::vector<std::string> flat;
+    for (int i = 0; i < 20; ++i) {
+        flat = probe(POINTS);
+        if (flat == ref)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT(flat.size(), POINTS.size());
+    EXPECT(flat[0], ref[0]);
+    EXPECT(flat[1], ref[1]);
+    EXPECT(flat[2], ref[2]);
+    EXPECT(flat[3], ref[3]);
+    EXPECT(flat[4] == flat[5] && flat[5] == flat[6], true);
+    EXPECT(monitorField(SR_MON, "srWeaving"), std::string("true"));
+
+    // 3. sbs: left eye squeezed into the left half, right eye into the right half
+    OK(setCapture("sbs"));
+    const int                              HALF = MW / 2;
+    const std::vector<std::pair<int, int>> SBSPOINTS{{LX / 2, TY}, {RX / 2, TY}, {HALF + (LX / 2), TY}, {HALF + (RX / 2), TY}};
+    std::vector<std::string>               sbs;
+    for (int i = 0; i < 20; ++i) {
+        sbs = probe(SBSPOINTS);
+        if (sbs.size() == SBSPOINTS.size() && sbs[0] == ref[0] && sbs[2] != ref[0])
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT(sbs.size(), SBSPOINTS.size());
+    EXPECT(sbs[0], ref[0]);
+    EXPECT(sbs[1], ref[0]);
+    EXPECT(sbs[2] == sbs[3] && !sbs[2].empty(), true);
+    EXPECT(sbs[2] != ref[0], true); // the right eye: the buffer's other half
+
+    // 4. back to 2D frames straight after a woven capture: no stripes may survive. Lose the helper
+    // with a long on delay, so the window stays visible and the respawned helper does not weave.
+    OK(setCapture("woven"));
+    for (int i = 0; i < 20; ++i) {
+        const auto W = probe(POINTS);
+        if (W.size() == POINTS.size() && W[4] != W[5])
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { lens_on_delay_ms = 10000 } })"));
+    const auto PID = monitorField(SR_MON, "srHelperPid");
+    ASSERT(fakeAlive(PID), true);
+    ASSERT(kill(std::stoi(PID), SIGKILL) == 0, true);
+    ASSERT(srWait("srWeaving", "false", 3), true);
+    std::vector<std::string> after;
+    for (int i = 0; i < 20; ++i) {
+        after = probe(POINTS);
+        if (after == ref)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT(after.size(), POINTS.size());
+    EXPECT(after == ref, true);
+    EXPECT(monitorField(SR_MON, "srWeaving"), std::string("false"));
+}
