@@ -843,7 +843,9 @@ void CHyprOpenGLImpl::end(CRenderContext& ctx) {
 
             // copy the damaged areas into the mirror buffer
             // we can't use the offloadFB for mirroring / ss, as it contains artifacts from blurring
-            if UNLIKELY (ctx.m_data.pMonitor->needsACopyFB() && !ctx.m_gl.fakeFrame) {
+            // (stereo:sr: a frame that composited both eyes saves its own copy, in the branch below)
+            const bool SRPANES = Monitor::Stereo::weavesOffscreen(PMONITOR->m_stereoMode) && !ctx.m_data.stereoPaneFBs.empty();
+            if UNLIKELY (ctx.m_data.pMonitor->needsACopyFB() && !ctx.m_gl.fakeFrame && !SRPANES) {
                 if (saveBufferForMirror(ctx, monbox))
                     ctx.m_data.pMonitor->resources()->markMirrorFBUpdated();
                 else
@@ -988,8 +990,23 @@ void CHyprOpenGLImpl::end(CRenderContext& ctx) {
                     }
                 }
 
-                BINDOUTPUT();
                 const auto WOVEN = SR ? SR->presentableTexture() : nullptr;
+
+                // captures and mirrors read the mirror buffer, never the scanout: give them the
+                // picture stereo_sr:capture asks for (§13.6), before the fence below is created so
+                // that it also covers this read of the output slot
+                if UNLIKELY (SRPANES && PMONITOR->needsACopyFB()) {
+                    static auto PCAPTURE = CConfigValue<Config::INTEGER>("stereo_sr:capture");
+                    const auto  MODE     = SrWeave::captureModeFor(*PCAPTURE, WOVEN != nullptr);
+                    if (saveStereoSrMirror(ctx, monbox, MODE, ctx.m_data.stereoPaneFBs[0]->getTexture(), LASTTEX, WOVEN)) {
+                        PMONITOR->resources()->markMirrorFBUpdated();
+                        if (SrWeave::captureNeedsFullRefresh(MODE))
+                            PMONITOR->resources()->markMirrorFBStale();
+                    } else
+                        PMONITOR->resources()->invalidateMirrorFB();
+                }
+
+                BINDOUTPUT();
                 if (WOVEN) {
                     // the woven image is final panel pixels: no CM, no scaling, the whole output
                     const CRegion SAVEDDAMAGE = ctx.m_data.damage;
@@ -2592,6 +2609,63 @@ bool CHyprOpenGLImpl::saveBufferForMirror(CRenderContext& ctx, const CBox& box) 
                   });
 
     blend(true);
+
+    return true;
+}
+
+// stereo:sr (docs/openxr/13-stereo-sr.md §13.6): the mirror copy of a frame that composited both
+// eyes. saveBufferForMirror would save the composite still in currentFB, which on such a frame is
+// the RIGHT eye; the scanout holds the lenticular weave. Captures and mirrors get, at the
+// monitor's own size: the left eye (CAPTURE_2D, the same picture a 2D frame of this monitor
+// captures, so a recording does not jump when the lens switches), both eyes squeezed side by side
+// (CAPTURE_SBS), or the woven image (CAPTURE_WOVEN). `left` and `right` are the eyes' composites
+// before the final CM, as saveBufferForMirror's source is; `woven` is final panel pixels.
+bool CHyprOpenGLImpl::saveStereoSrMirror(CRenderContext& ctx, const CBox& box, SrWeave::eCaptureMode mode, SP<ITexture> left, SP<ITexture> right, SP<ITexture> woven) {
+    const auto PMONITOR  = ctx.m_data.pMonitor;
+    const auto RESOURCES = PMONITOR->resources();
+    // the unmodified copy, when the monitor keeps one, follows pane 0 (IHyprRenderer::finishStereoPane)
+    const auto LEFT = RESOURCES->m_mirrorTex ? RESOURCES->m_mirrorTex : std::move(left);
+    if (!LEFT || (mode == SrWeave::CAPTURE_SBS && !right) || (mode == SrWeave::CAPTURE_WOVEN && !woven)) {
+        LOG(Log::ERR, "stereo:sr {}: no source texture for the capture copy", PMONITOR->m_name);
+        return false;
+    }
+
+    const CBox    FULLBOX = {{}, PMONITOR->m_transformedSize};
+    const CRegion FULL    = {FULLBOX};
+
+    auto          fb    = RESOURCES->mirrorFB();
+    auto          guard = g_pHyprRenderer->bindTempFB(ctx, fb);
+    // the weave-input pack may have run already: put back the state saveBufferForMirror runs in
+    g_pHyprRenderer->setProjectionType(ctx, RPT_MONITOR);
+    ctx.m_data.transformDamage = false;
+    setViewport(0, 0, FULLBOX.width, FULLBOX.height);
+    m_scissorOffset = {};
+
+    // end() runs its blits unblended; leave the state as it was found for the present that follows
+    const bool SAVEDBLEND = blendEnabled();
+    blend(false);
+    const auto DRAW = [&](SP<ITexture> tex, const CBox& dest, const CRegion* damage) {
+        renderTexture(ctx, std::move(tex), dest,
+                      STextureRenderData{
+                          .damage        = damage,
+                          .a             = 1.F,
+                          .round         = 0,
+                          .discardActive = false,
+                          .allowCustomUV = false,
+                      });
+    };
+    switch (mode) {
+        // the stock copy's damage, widened to every pane's (both eyes were drawn under the same)
+        case SrWeave::CAPTURE_2D: DRAW(LEFT, box, &ctx.m_data.damage); break;
+        // a squeezed copy moves every pixel: redraw it whole
+        case SrWeave::CAPTURE_SBS:
+            DRAW(LEFT, CBox{box.x / 2.0, box.y, box.width / 2.0, box.height}, &FULL);
+            DRAW(std::move(right), CBox{(box.x + FULLBOX.width) / 2.0, box.y, box.width / 2.0, box.height}, &FULL);
+            break;
+        // the woven image is the scanout: no zoom, the whole output
+        case SrWeave::CAPTURE_WOVEN: DRAW(std::move(woven), FULLBOX, &FULL); break;
+    }
+    blend(SAVEDBLEND);
 
     return true;
 }

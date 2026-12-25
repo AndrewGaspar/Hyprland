@@ -50,6 +50,9 @@ namespace Render {
 namespace Config {
     class CGradientValueData;
 }
+namespace SrWeave {
+    enum eCaptureMode : uint8_t;
+}
 
 namespace Render::GL {
     class CDualKawaseBlurProvider;
@@ -227,6 +230,7 @@ namespace Render::GL {
         void                                      destroyMonitorResources(PHLMONITORREF);
 
         bool                                      saveBufferForMirror(CRenderContext& ctx, const CBox&);
+        bool saveStereoSrMirror(CRenderContext& ctx, const CBox& box, SrWeave::eCaptureMode mode, SP<ITexture> left, SP<ITexture> right, SP<ITexture> woven);
 
         void                                      applyScreenShader(const std::string& path);
 

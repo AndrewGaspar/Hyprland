@@ -213,3 +213,15 @@ SPaneSize SrWeave::paneSizeFor(int panelW, int panelH, int recTexW, int recTexH,
     const auto EVEN = [](double v, int hi) { return std::clamp(roundEven(v), std::min(64, hi), hi); };
     return {.width = EVEN(w, panelW), .height = EVEN(h, panelH)};
 }
+
+SrWeave::eCaptureMode SrWeave::captureModeFor(int64_t configured, bool presentsWoven) {
+    switch (configured) {
+        case CAPTURE_SBS: return CAPTURE_SBS;
+        case CAPTURE_WOVEN: return presentsWoven ? CAPTURE_WOVEN : CAPTURE_2D;
+        default: return CAPTURE_2D;
+    }
+}
+
+bool SrWeave::captureNeedsFullRefresh(eCaptureMode mode) {
+    return mode != CAPTURE_2D;
+}
