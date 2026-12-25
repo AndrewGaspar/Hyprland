@@ -2,19 +2,29 @@
 // LeiaSR runtime or a GPU, for exercising the compositor's stereo:sr controller (spawn, rings,
 // weave bookkeeping, lens commands, loss and respawn) in a headless test compositor. Never
 // installed. It imports nothing: buffers are accepted by id, WEAVE waits for the acquire fence and
-// answers "woven" without touching the output (whose contents are therefore undefined).
+// answers "woven" without touching the output (whose contents are therefore undefined) — except in
+// `pattern` mode, below.
 //
 // The compositor starts it with fixed arguments, so it is configured from the environment:
 //   HYPXR_SRWEAVE_FAKE_PANEL  WxH the panel reports (default 1920x1080)
 //   HYPXR_SRWEAVE_FAKE_MODE   ok (default) | fail-import | stall (never answers WEAVE) |
-//                             version (reports a protocol mismatch) | exit-after=N (exit(3) after N weaves)
+//                             version (reports a protocol mismatch) | exit-after=N (exit(3) after N weaves) |
+//                             pattern (refuses non-LINEAR outputs, so the compositor falls back to
+//                             LINEAR, and paints every output it accepts with FAKE_WOVEN_PATTERN:
+//                             1-pixel columns alternating magenta and green, the stand-in for a woven
+//                             image that a capture test must never see in a 2D capture)
 
 #include "Protocol.hpp"
 #include "Transport.hpp"
 
+#include <drm_fourcc.h>
+#include <linux/dma-buf.h>
 #include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -35,6 +45,41 @@ static int toInt(std::string_view s, int fallback) {
     int out = fallback;
     std::from_chars(s.data(), s.data() + s.size(), out);
     return out;
+}
+
+// XRGB8888 (0xXXRRGGBB): even columns magenta, odd columns green
+static constexpr std::array<uint32_t, 2> FAKE_WOVEN_PATTERN = {0xFFFF00FFU, 0xFF00FF00U};
+
+// CPU-write FAKE_WOVEN_PATTERN into a LINEAR single-plane XRGB/ARGB8888 dma-buf. Once at import is
+// enough: nothing but the helper ever writes an output slot.
+static bool paintPattern(const SImportBuffer& m) {
+    if (m.modifier != DRM_FORMAT_MOD_LINEAR || m.planes.size() != 1 || m.fds.size() != 1 || (m.fourcc != DRM_FORMAT_XRGB8888 && m.fourcc != DRM_FORMAT_ARGB8888))
+        return false;
+
+    const size_t STRIDE = m.planes[0].stride;
+    const size_t LEN    = m.planes[0].offset + (STRIDE * m.height);
+    if (STRIDE < m.width * 4ULL)
+        return false;
+
+    void* map = mmap(nullptr, LEN, PROT_READ | PROT_WRITE, MAP_SHARED, m.fds[0].get(), 0);
+    if (map == MAP_FAILED) {
+        std::println(stderr, "fake helper: mmap of output {} failed", m.bufferId);
+        return false;
+    }
+
+    dma_buf_sync sync{.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
+    ioctl(m.fds[0].get(), DMA_BUF_IOCTL_SYNC, &sync);
+    auto* base = static_cast<uint8_t*>(map) + m.planes[0].offset;
+    for (uint32_t y = 0; y < m.height; ++y) {
+        auto* row = reinterpret_cast<uint32_t*>(base + (y * STRIDE)); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+        for (uint32_t x = 0; x < m.width; ++x) {
+            row[x] = FAKE_WOVEN_PATTERN[x % 2];
+        }
+    }
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+    ioctl(m.fds[0].get(), DMA_BUF_IOCTL_SYNC, &sync);
+    munmap(map, LEN);
+    return true;
 }
 
 int main(int argc, char** argv) {
@@ -95,7 +140,12 @@ int main(int argc, char** argv) {
                     std::println(stderr, "fake helper: HELLO from {}", m.clientName);
                     (void)Transport::send(fd, status, ++seq);
                 } else if constexpr (std::is_same_v<T, SImportBuffer>) {
-                    const bool OK = MODE != "fail-import";
+                    bool OK = MODE != "fail-import";
+                    if (OK && MODE == "pattern" && m.role == ROLE_OUTPUT) {
+                        OK = paintPattern(m);
+                        std::println(stderr, "fake helper: output {} ({}x{}, modifier {:#x}) {}", m.bufferId, m.width, m.height, m.modifier,
+                                     OK ? "painted with the woven pattern" : "refused: pattern mode paints LINEAR XRGB8888 only");
+                    }
                     (void)Transport::send(fd,
                                           SImportResult{
                                               .bufferId = m.bufferId,
