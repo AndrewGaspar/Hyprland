@@ -60,14 +60,21 @@ static void terminateHelper(CFileDescriptor&& pidfd) {
     if (!pidfd.isValid())
         return;
     pidfdKill(pidfd, SIGTERM);
+
+    // the event loop drops a timer nobody else holds (nudgeTimers: strongRef <= 1) before it fires,
+    // so the pending reapers live here
+    static std::vector<SP<CEventLoopTimer>> reapers;
+    std::erase_if(reapers, [](const auto& t) { return !t->armed(); }); // call() disarms a fired timer
+
     auto owned = makeShared<CFileDescriptor>(std::move(pidfd));
-    g_pEventLoopManager->addTimer(makeShared<CEventLoopTimer>(
+    reapers.emplace_back(makeShared<CEventLoopTimer>(
         std::chrono::milliseconds(2000),
         [owned](SP<CEventLoopTimer> self, void* data) {
             pidfdKill(*owned, SIGKILL);
             owned->reset();
         },
         nullptr));
+    g_pEventLoopManager->addTimer(reapers.back());
 }
 
 static bool fenceSignalled(const CFileDescriptor& fence) {
