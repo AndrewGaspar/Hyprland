@@ -21,8 +21,40 @@ namespace Realtime {
 
     inline constexpr uint64_t LIMIT_INFINITY = ~0ULL; // RLIM_INFINITY on Linux
 
+    // What a SIGKILL of this process costs. It decides whether a thread may be realtime under a
+    // finite hard RLIMIT_RTTIME: the kernel checks that limit only when the thread returns to user
+    // mode, the hard limit first, so one kernel call longer than it is SIGKILL with no SIGXCPU
+    // before it. No handler can prevent that.
+    enum eProcessKind : uint8_t {
+        PROCESS_ESSENTIAL = 0, // the compositor: never realtime under a finite hard limit
+        PROCESS_DISPOSABLE,    // hypxr-srweave: respawned by the compositor, may take the risk
+    };
+
+    enum eRealtimePath : uint8_t {
+        PATH_DIRECT = 0,         // sched_setscheduler, allowed by RLIMIT_RTPRIO
+        PATH_RTKIT,              // rtkit, which insists on a finite hard RLIMIT_RTTIME
+        PATH_REFUSED_NO_RTPRIO,  // only rtkit could grant it, and the process is essential
+        PATH_REFUSED_HARD_LIMIT, // the process already has a finite hard RLIMIT_RTTIME
+    };
+
+    struct SRealtimeLimits {
+        uint64_t rtprio     = 0;              // RLIMIT_RTPRIO, soft
+        uint64_t rttimeHard = LIMIT_INFINITY; // RLIMIT_RTTIME, hard, in µs
+    };
+
+    // How (or why not) a thread of a KIND process gets realtime priority PRIO
+    eRealtimePath choosePath(eProcessKind kind, const SRealtimeLimits& limits, int prio);
+    bool          isRefusal(eRealtimePath path);
+
+    // The --realtime mode for a (re)spawned hypxr-srweave after LOSSES unexpected exits this
+    // session: realtime is dropped after MAX_REALTIME_HELPER_LOSSES, so a helper the hard limit
+    // keeps killing cannot loop.
+    inline constexpr int MAX_REALTIME_HELPER_LOSSES = 2;
+    eMode                helperMode(eMode configured, int losses);
+
     // The RLIMIT_RTTIME safety net. The soft limit raises SIGXCPU, which demotes the thread; the
-    // hard limit is SIGKILL, so it only exists because rtkit insists on one (≤ RTTimeUSecMax).
+    // hard limit is SIGKILL, so it only exists because rtkit insists on one (≤ RTTimeUSecMax), and
+    // only in a PROCESS_DISPOSABLE process.
     inline constexpr uint64_t SOFT_RTTIME_US = 50'000;
     inline constexpr uint64_t HARD_RTTIME_US = 200'000;
 
@@ -39,8 +71,10 @@ namespace Realtime {
     // the hard limit is left as it is, so no SIGKILL is added where none was.
     SRtTimeLimits rtTimeLimits(SRtTimeLimits current, bool viaRtkit, std::optional<uint64_t> rtkitMaxUs);
 
-    // The limits a forked child gets: the soft limit the process started with, within the hard limit
-    // that can no longer be raised. Children never see the 50 ms SIGXCPU meant for our threads.
+    // The limits a forked child gets: the soft limit the process started with, within the current
+    // hard limit. In the compositor that one is never touched, so its children get exactly what it
+    // started with; in a process that went through rtkit it can no longer be raised. Children never
+    // see the 50 ms SIGXCPU meant for our threads.
     SRtTimeLimits childRtTimeLimits(SRtTimeLimits original, SRtTimeLimits current);
 
     // a SCHED_FIFO/RR priority within [1, rtkit's MaxRealtimePriority]

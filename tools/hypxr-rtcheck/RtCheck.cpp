@@ -1,14 +1,20 @@
 // hypxr-rtcheck: exercises src/helpers/realtime on this machine, in this throwaway process only
 // (docs/openxr/14-realtime-scheduling.md §6).
 //
-//   hypxr-rtcheck [--mode 0|1|2] [--prio N] [--no-burst]
+//   hypxr-rtcheck [--disposable] [--mode 0|1|2] [--prio N] [--no-burst]
 //
-// 1. promotes its own main thread (rtkit or RLIMIT_RTPRIO) and prints `chrt -p` for it;
+// Without --disposable it follows the compositor's rule: realtime only through RLIMIT_RTPRIO and
+// without a finite hard RLIMIT_RTTIME, else nice -15; the hard limit must stay as it was, and one
+// long kernel call must not kill the process. With --disposable it follows hypxr-srweave's rule,
+// which also allows rtkit (no long kernel call then: that is the SIGKILL the rule accepts).
+//
+// 1. promotes its own main thread and prints `chrt -p` for it;
 // 2. checks that a forked child and a new thread start SCHED_OTHER nice 0, and the child's
 //    RLIMIT_RTTIME soft limit is not the 50 ms safety-net one;
-// 3. twice: busy-loops while realtime (stopping at 150 ms whatever happens, below the 200 ms hard
+// 3. if realtime, twice: busy-loops while realtime (stopping at 150 ms whatever happens, below the 200 ms hard
 //    limit), expects the SIGXCPU demotion at ~50 ms, then the backoff re-promotion. The second
-//    round proves the handler put back the soft limit the kernel had raised by 1 s.
+//    round proves the handler put back the soft limit the kernel had raised by 1 s;
+// 4. if realtime: a CScopedNormalPolicy section, after which the RLIMIT_RTTIME budget starts afresh.
 // Exit 0 when every check passed.
 
 #include "Realtime.hpp"
@@ -25,6 +31,7 @@
 #include <sched.h>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -78,9 +85,25 @@ static void runChrt(pid_t tid) {
     waitpid(PID, &status, 0);
 }
 
-static bool busyUntilDemoted(pid_t tid, double& demotedAfterMs) {
-    // block first: a wakeup resets the kernel's per-thread realtime timeout
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+// one write() of 1.2 GiB of zeroes: a few hundred ms in the kernel without a return to user mode
+static double longKernelCallMs() {
+    const size_t N    = size_t{1200} << 20;
+    void*        zero = mmap(nullptr, N, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    const int    FD   = memfd_create("hypxr-rtcheck", MFD_CLOEXEC);
+    if (zero == MAP_FAILED || FD < 0)
+        return -1;
+    const auto    START = Clock::now();
+    const ssize_t W     = write(FD, zero, N);
+    const double  MS    = std::chrono::duration<double, std::milli>(Clock::now() - START).count();
+    close(FD);
+    munmap(zero, N);
+    return W > 0 ? MS : -1;
+}
+
+static bool busyUntilDemoted(pid_t tid, double& demotedAfterMs, bool blockFirst = true) {
+    // a wakeup resets the kernel's per-thread realtime timeout
+    if (blockFirst)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const auto START = Clock::now();
     while (Clock::now() - START < std::chrono::milliseconds(150)) {
         if (!Realtime::isRealtimeNow(tid))
@@ -92,6 +115,7 @@ static bool busyUntilDemoted(pid_t tid, double& demotedAfterMs) {
 
 int main(int argc, char** argv) {
     auto mode  = Realtime::MODE_REALTIME;
+    auto kind  = Realtime::PROCESS_ESSENTIAL;
     int  prio  = 5;
     bool burst = true;
     for (int i = 1; i < argc; ++i) {
@@ -105,21 +129,31 @@ int main(int argc, char** argv) {
             std::from_chars(argv[i + 1], argv[i + 1] + std::string_view{argv[i + 1]}.size(), prio);
             prio = std::clamp(prio, 1, 20);
             ++i;
-        } else if (A == "--no-burst")
+        } else if (A == "--disposable")
+            kind = Realtime::PROCESS_DISPOSABLE;
+        else if (A == "--no-burst")
             burst = false;
         else {
-            std::fputs("usage: hypxr-rtcheck [--mode 0|1|2] [--prio 1..20] [--no-burst]\n", stderr);
+            std::fputs("usage: hypxr-rtcheck [--disposable] [--mode 0|1|2] [--prio 1..20] [--no-burst]\n", stderr);
             return 64;
         }
     }
 
     auto& sched = *Realtime::scheduler();
     sched.setLogSink([](Realtime::eLogLevel level, std::string_view s) { say(std::format("{}{}", level == Realtime::LOG_WARN ? "WARN " : "", s)); });
+    sched.setProcessKind(kind);
     sched.setMode(mode);
 
     const pid_t TID    = sc<pid_t>(syscall(SYS_gettid));
     const auto  BEFORE = snapshotSelf();
     say(std::format("before: {}; RLIMIT_RTTIME {} / {}", Realtime::describeLive(TID), BEFORE.rtSoft, BEFORE.rtHard));
+
+    rlimit rtprio{};
+    getrlimit(RLIMIT_RTPRIO, &rtprio);
+    const auto PATH   = Realtime::choosePath(kind, {.rtprio = rtprio.rlim_cur, .rttimeHard = BEFORE.rtHard}, prio);
+    const bool WANTRT = mode == Realtime::MODE_REALTIME && !Realtime::isRefusal(PATH);
+    say(std::format("{} process, RLIMIT_RTPRIO {}: expecting {}", kind == Realtime::PROCESS_ESSENTIAL ? "essential" : "disposable", rtprio.rlim_cur,
+                    WANTRT ? (PATH == Realtime::PATH_DIRECT ? "realtime, direct" : "realtime via rtkit") : "no realtime"));
 
     const int SLOT = sched.addCurrentThread("rtcheck", prio);
     check(SLOT >= 0, "addCurrentThread");
@@ -128,7 +162,11 @@ int main(int argc, char** argv) {
     say(std::format("after: {}", Realtime::describeLive(TID)));
     runChrt(TID);
 
-    if (mode == Realtime::MODE_REALTIME)
+    if (kind == Realtime::PROCESS_ESSENTIAL)
+        check(snapshotSelf().rtHard == BEFORE.rtHard, "the hard RLIMIT_RTTIME was not touched");
+    if (!WANTRT)
+        check(!GOTRT && !Realtime::isRealtimeNow(TID), "main thread not realtime");
+    else
         check(GOTRT && Realtime::isRealtimeNow(TID) && (sched_getscheduler(0) & SCHED_RESET_ON_FORK), "main thread realtime with SCHED_RESET_ON_FORK");
     if (mode != Realtime::MODE_OFF)
         check(getpriority(PRIO_PROCESS, 0) <= Realtime::NICE_LEVEL || GOTRT, "nice level obtained (or realtime)");
@@ -151,6 +189,8 @@ int main(int argc, char** argv) {
     waitpid(CHILD, nullptr, 0);
     say(std::format("forked child: policy {:#x}, nice {}, RLIMIT_RTTIME {} / {}", child.policy, child.nice, child.rtSoft, child.rtHard));
     check(child.policy == SCHED_OTHER && child.nice == 0, "forked child is SCHED_OTHER nice 0 without reset-on-fork");
+    if (kind == Realtime::PROCESS_ESSENTIAL)
+        check(child.rtSoft == BEFORE.rtSoft && child.rtHard == BEFORE.rtHard, "forked child has the RLIMIT_RTTIME this process started with");
     check(child.rtSoft != Realtime::SOFT_RTTIME_US || BEFORE.rtSoft == Realtime::SOFT_RTTIME_US, "forked child does not inherit the 50 ms soft RTTIME limit");
 
     // a new thread
@@ -201,6 +241,15 @@ int main(int argc, char** argv) {
         check(sched.sigxcpuCount() == 2, std::format("{} SIGXCPU in two rounds, no SIGKILL (we are still here)", sched.sigxcpuCount()));
     }
 
+    // spend most of the budget first: after the section it must start afresh, although the kernel does
+    // not reset it on a change of policy
+    if (burst && GOTRT) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto START = Clock::now();
+        while (Clock::now() - START < std::chrono::milliseconds(35)) {
+            ;
+        }
+    }
     {
         Realtime::CScopedNormalPolicy guard("rtcheck guarded section");
         if (GOTRT)
@@ -210,6 +259,21 @@ int main(int argc, char** argv) {
     sched.service();
     if (GOTRT)
         check(Realtime::isRealtimeNow(TID), "realtime again after the guarded section and the next service()");
+    if (burst && GOTRT) {
+        double     ms      = 0;
+        const bool DEMOTED = busyUntilDemoted(TID, ms, false);
+        check(DEMOTED && ms > 40, std::format("a full budget after the guarded section: demoted after {:.1f} ms", ms));
+    }
+
+    if (burst && kind == Realtime::PROCESS_ESSENTIAL) {
+        if (const int WAIT = sched.service(); GOTRT && WAIT > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(WAIT));
+            sched.service();
+        }
+        const bool   RT = Realtime::isRealtimeNow(TID);
+        const double MS = longKernelCallMs();
+        check(MS >= 0, std::format("survived one {:.0f} ms kernel call {}", MS, RT ? "as a realtime thread" : "(not realtime)"));
+    }
 
     std::fputs(sched.describe("  ").c_str(), stderr);
     say(g_failures ? std::format("{} check(s) FAILED", g_failures) : "all checks passed");

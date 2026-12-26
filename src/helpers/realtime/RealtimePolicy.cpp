@@ -13,6 +13,22 @@ std::optional<eMode> Realtime::modeFromInt(int64_t v) {
     }
 }
 
+eRealtimePath Realtime::choosePath(eProcessKind kind, const SRealtimeLimits& limits, int prio) {
+    if (kind == PROCESS_ESSENTIAL && limits.rttimeHard != LIMIT_INFINITY)
+        return PATH_REFUSED_HARD_LIMIT;
+    if (prio > 0 && limits.rtprio >= static_cast<uint64_t>(prio)) // LIMIT_INFINITY included
+        return PATH_DIRECT;
+    return kind == PROCESS_ESSENTIAL ? PATH_REFUSED_NO_RTPRIO : PATH_RTKIT;
+}
+
+bool Realtime::isRefusal(eRealtimePath path) {
+    return path == PATH_REFUSED_NO_RTPRIO || path == PATH_REFUSED_HARD_LIMIT;
+}
+
+eMode Realtime::helperMode(eMode configured, int losses) {
+    return configured == MODE_REALTIME && losses >= MAX_REALTIME_HELPER_LOSSES ? MODE_NICE : configured;
+}
+
 SRtTimeLimits Realtime::rtTimeLimits(SRtTimeLimits current, bool viaRtkit, std::optional<uint64_t> rtkitMaxUs) {
     SRtTimeLimits out = current;
     if (viaRtkit) {

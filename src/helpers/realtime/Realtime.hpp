@@ -7,14 +7,20 @@
 //
 // A thread gets, in order of preference:
 //   1. SCHED_FIFO directly, when RLIMIT_RTPRIO allows it (limits.conf / a realtime group);
-//   2. SCHED_RR from rtkit (org.freedesktop.RealtimeKit1.MakeThreadRealtime);
+//   2. in a PROCESS_DISPOSABLE process only: SCHED_RR from rtkit
+//      (org.freedesktop.RealtimeKit1.MakeThreadRealtime);
 //   3. nice -15 (RLIMIT_NICE, else rtkit MakeThreadHighPriority) — which every promoted thread
 //      also holds underneath, so a demotion lands there and not at nice 0;
 //   4. nothing.
 // Every promoted thread carries SCHED_RESET_ON_FORK, so threads and processes it creates later
 // start SCHED_OTHER at nice 0. A SIGXCPU handler (RLIMIT_RTTIME soft limit) demotes every
-// realtime thread before the hard limit's SIGKILL could take the session down; the servicing
-// thread re-promotes later with exponential backoff, and gives up after too many demotions.
+// realtime thread that runs away; the servicing thread re-promotes later with exponential backoff,
+// and gives up after too many demotions.
+//
+// The handler cannot protect against the HARD limit: a single long kernel call goes past it and is
+// SIGKILLed on return, without a SIGXCPU first. rtkit insists on a finite hard limit, so the
+// compositor (PROCESS_ESSENTIAL, the default) never goes realtime through it, nor under a finite
+// hard limit it inherited, and never lowers its own.
 
 #include "RealtimePolicy.hpp"
 
@@ -65,6 +71,7 @@ namespace Realtime {
         bool        gaveUp    = false;
         bool        guarded   = false;
         std::string live; // the kernel's view now (describeLive)
+        bool        refused = false; // realtime was not tried, for safety (lastError says why)
         std::string lastError;
     };
 
@@ -103,6 +110,8 @@ namespace Realtime {
         CScheduler& operator=(const CScheduler&) = delete;
 
         void        setLogSink(LogSink sink);
+        // before the first thread is added; PROCESS_ESSENTIAL unless told otherwise
+        void setProcessKind(eProcessKind kind);
         // applies to every known thread at once (promote, or restore SCHED_OTHER nice 0)
         void  setMode(eMode mode);
         eMode mode() const;
@@ -146,6 +155,7 @@ namespace Realtime {
             std::optional<CRepromoteBackoff::Clock::time_point> retryAt;
             std::string                                         lastError;
             std::string                                         reported;              // the last "obtained" line, to log only changes
+            bool                                                refused       = false; // the last promote() refused realtime (isRefusal)
             bool                                                afterDemotion = false; // the pending retry follows a demotion (else a SCHED_OTHER section)
         };
 
@@ -155,10 +165,13 @@ namespace Realtime {
         bool                                 ensureSafetyNet(bool viaRtkit);
         const SRtkitProps&                   rtkitProps();
         void                                 syncSlot(int slot);
+        std::string                          refusalText(eRealtimePath path, const SRealtimeLimits& limits, int prio) const;
+        bool                                 mustLeaveRealtime() const;
         void                                 handleDemotion(int slot, std::string_view why);
 
         LogSink                              m_sink;
         eMode                                m_mode = MODE_REALTIME;
+        eProcessKind                         m_kind = PROCESS_ESSENTIAL;
         std::array<SThread, MAX_THREADS>     m_threads;
         std::optional<SRtkitProps>           m_rtkit;
         bool                                 m_safetyNet      = false;

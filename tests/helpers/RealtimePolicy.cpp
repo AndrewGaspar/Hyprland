@@ -4,6 +4,12 @@
 #include <gtest/gtest.h>
 #include <hyprutils/memory/Casts.hpp>
 
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -16,6 +22,48 @@ TEST(RealtimePolicy, modeFromInt) {
     EXPECT_EQ(modeFromInt(2), MODE_REALTIME);
     EXPECT_EQ(modeFromInt(3), std::nullopt);
     EXPECT_EQ(modeFromInt(-1), std::nullopt);
+}
+
+// ---- the rule that keeps the compositor alive: never realtime under a finite hard RLIMIT_RTTIME ----
+
+// this laptop, and any stock install: only rtkit could grant realtime
+TEST(RealtimePolicy, essentialNeverUsesRtkit) {
+    EXPECT_EQ(choosePath(PROCESS_ESSENTIAL, {.rtprio = 0}, PRIO_COMPOSITOR_MAIN), PATH_REFUSED_NO_RTPRIO);
+    // not enough for this thread is the same as none
+    EXPECT_EQ(choosePath(PROCESS_ESSENTIAL, {.rtprio = 10}, PRIO_XR_FRAME), PATH_REFUSED_NO_RTPRIO);
+    EXPECT_TRUE(isRefusal(PATH_REFUSED_NO_RTPRIO));
+}
+
+TEST(RealtimePolicy, essentialGoesRealtimeDirectly) {
+    EXPECT_EQ(choosePath(PROCESS_ESSENTIAL, {.rtprio = 10}, PRIO_COMPOSITOR_MAIN), PATH_DIRECT);
+    EXPECT_EQ(choosePath(PROCESS_ESSENTIAL, {.rtprio = 20}, PRIO_XR_FRAME), PATH_DIRECT);
+    EXPECT_EQ(choosePath(PROCESS_ESSENTIAL, {.rtprio = LIMIT_INFINITY}, PRIO_XR_FRAME), PATH_DIRECT);
+    EXPECT_FALSE(isRefusal(PATH_DIRECT));
+}
+
+TEST(RealtimePolicy, essentialRefusesAFiniteHardLimit) {
+    for (const uint64_t HARD : {uint64_t{0}, uint64_t{200'000}, uint64_t{10'000'000}, LIMIT_INFINITY - 1}) {
+        EXPECT_EQ(choosePath(PROCESS_ESSENTIAL, {.rtprio = 99, .rttimeHard = HARD}, PRIO_COMPOSITOR_MAIN), PATH_REFUSED_HARD_LIMIT);
+        EXPECT_EQ(choosePath(PROCESS_ESSENTIAL, {.rtprio = 0, .rttimeHard = HARD}, PRIO_COMPOSITOR_MAIN), PATH_REFUSED_HARD_LIMIT);
+    }
+    EXPECT_TRUE(isRefusal(PATH_REFUSED_HARD_LIMIT));
+}
+
+TEST(RealtimePolicy, disposableMayUseRtkit) {
+    EXPECT_EQ(choosePath(PROCESS_DISPOSABLE, {.rtprio = 0}, PRIO_SR_WEAVE), PATH_RTKIT);
+    EXPECT_EQ(choosePath(PROCESS_DISPOSABLE, {.rtprio = 0, .rttimeHard = 200'000}, PRIO_SR_WEAVE), PATH_RTKIT);
+    EXPECT_EQ(choosePath(PROCESS_DISPOSABLE, {.rtprio = 20}, PRIO_SR_WEAVE), PATH_DIRECT);
+    EXPECT_FALSE(isRefusal(PATH_RTKIT));
+}
+
+// a helper the hard limit keeps killing comes back without realtime
+TEST(RealtimePolicy, helperDropsRealtimeAfterRepeatedLosses) {
+    EXPECT_EQ(helperMode(MODE_REALTIME, 0), MODE_REALTIME);
+    EXPECT_EQ(helperMode(MODE_REALTIME, MAX_REALTIME_HELPER_LOSSES - 1), MODE_REALTIME);
+    EXPECT_EQ(helperMode(MODE_REALTIME, MAX_REALTIME_HELPER_LOSSES), MODE_NICE);
+    EXPECT_EQ(helperMode(MODE_REALTIME, 1000), MODE_NICE);
+    EXPECT_EQ(helperMode(MODE_NICE, 1000), MODE_NICE);
+    EXPECT_EQ(helperMode(MODE_OFF, 1000), MODE_OFF);
 }
 
 // rtkit refuses a process whose hard RLIMIT_RTTIME is unlimited or above RTTimeUSecMax
@@ -57,12 +105,14 @@ TEST(RealtimePolicy, idempotent) {
 }
 
 TEST(RealtimePolicy, childLimits) {
-    // the process started unlimited; the hard limit was lowered for rtkit and cannot go back up
+    // the helper: it started unlimited; the hard limit was lowered for rtkit and cannot go back up
     const auto C = childRtTimeLimits({}, {.soft = 50'000, .hard = 200'000});
     EXPECT_EQ(C.soft, 200'000U);
     EXPECT_EQ(C.hard, 200'000U);
-    // direct path: everything unlimited again
-    EXPECT_EQ(childRtTimeLimits({}, {.soft = 50'000, .hard = LIMIT_INFINITY}), SRtTimeLimits{});
+    // the compositor: only its soft limit is ever changed, so children get its starting limits back
+    for (const auto& START : {SRtTimeLimits{}, SRtTimeLimits{.soft = 3'000'000, .hard = LIMIT_INFINITY}}) {
+        EXPECT_EQ(childRtTimeLimits(START, rtTimeLimits(START, false, std::nullopt)), START);
+    }
     // a start soft limit below the hard one survives
     EXPECT_EQ(childRtTimeLimits({.soft = 5'000, .hard = LIMIT_INFINITY}, {.soft = 50'000, .hard = 200'000}).soft, 5'000U);
 }
@@ -148,4 +198,91 @@ TEST(RealtimeScheduler, offLeavesTheThreadAlone) {
     EXPECT_EQ(s.service(), -1); // nothing to retry, nothing to watch
     withdrawThread(SLOT);
     EXPECT_TRUE(s.status().empty());
+}
+
+// ---- a real process, the way the compositor does it (unprivileged) ----
+//
+// Each body runs in a fresh hyprland_gtests process (threadsafe death tests re-exec), because the
+// limits and the SIGXCPU handler are process-wide. Whatever this machine allows, the main thread
+// must end up either not realtime or without a finite hard RLIMIT_RTTIME, and one long kernel call
+// must not kill it.
+
+static rlimit rtTimeNow() {
+    rlimit lim{};
+    getrlimit(RLIMIT_RTTIME, &lim);
+    return lim;
+}
+
+static uint64_t memAvailableMiB() {
+    std::ifstream f("/proc/meminfo");
+    for (std::string key, rest; f >> key; std::getline(f, rest)) {
+        uint64_t kib = 0;
+        if (key == "MemAvailable:" && f >> kib)
+            return kib / 1024;
+    }
+    return 0;
+}
+
+// one write() of 1.2 GiB of zeroes: a few hundred ms in the kernel without a return to user mode
+static double longKernelCallMs() {
+    const size_t N    = size_t{1200} << 20;
+    void*        zero = mmap(nullptr, N, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    const int    FD   = memfd_create("hyprland-gtest-rt", MFD_CLOEXEC);
+    if (zero == MAP_FAILED || FD < 0)
+        return -1;
+    const auto    START = Clock::now();
+    const ssize_t W     = write(FD, zero, N);
+    const double  MS    = std::chrono::duration<double, std::milli>(Clock::now() - START).count();
+    close(FD);
+    munmap(zero, N);
+    return W > 0 ? MS : -1;
+}
+
+[[noreturn]] static void essentialProcessBody() {
+    const rlimit BEFORE = rtTimeNow();
+    const pid_t  TID    = Hyprutils::Memory::sc<pid_t>(syscall(SYS_gettid));
+    CScheduler   s;
+    s.setMode(MODE_REALTIME);
+    s.addCurrentThread("gtest main", PRIO_COMPOSITOR_MAIN);
+    const rlimit AFTER = rtTimeNow();
+    std::fputs(s.describe("  ").c_str(), stderr);
+    if (AFTER.rlim_max != BEFORE.rlim_max)
+        _exit(2); // the hard limit was lowered: rtkit's bargain
+    if (isRealtimeNow(TID) && AFTER.rlim_max != RLIM_INFINITY)
+        _exit(3);
+    if (!isRealtimeNow(TID) && !s.status().at(0).refused)
+        _exit(4);
+    const double MS = longKernelCallMs();
+    std::fprintf(stderr, "one %.0f ms kernel call survived\n", MS);
+    _exit(MS < 0 ? 5 : 0);
+}
+
+[[noreturn]] static void finiteHardLimitBody() {
+    const rlimit LIM{.rlim_cur = 100'000, .rlim_max = 200'000};
+    setrlimit(RLIMIT_RTTIME, &LIM);
+    const pid_t TID = Hyprutils::Memory::sc<pid_t>(syscall(SYS_gettid));
+    CScheduler  s;
+    s.setMode(MODE_REALTIME);
+    s.addCurrentThread("gtest main", PRIO_COMPOSITOR_MAIN);
+    const rlimit AFTER = rtTimeNow();
+    std::fputs(s.describe("  ").c_str(), stderr);
+    if (isRealtimeNow(TID) || !s.status().at(0).refused)
+        _exit(2);
+    _exit(AFTER.rlim_cur == LIM.rlim_cur && AFTER.rlim_max == LIM.rlim_max ? 0 : 3);
+}
+
+TEST(RealtimeSchedulerDeathTest, essentialProcessSurvivesALongKernelCall) {
+    if (rtTimeNow().rlim_max != RLIM_INFINITY)
+        GTEST_SKIP() << "started with a finite hard RLIMIT_RTTIME";
+    if (memAvailableMiB() < 4096)
+        GTEST_SKIP() << "less than 4 GiB of memory available";
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(essentialProcessBody(), testing::ExitedWithCode(0), "kernel call survived");
+}
+
+TEST(RealtimeSchedulerDeathTest, essentialProcessRefusesAFiniteHardLimit) {
+    if (rtTimeNow().rlim_max < 200'000)
+        GTEST_SKIP() << "started with a hard RLIMIT_RTTIME below 200 ms";
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(finiteHardLimitBody(), testing::ExitedWithCode(0), "hard RLIMIT_RTTIME of 200 ms");
 }

@@ -11,6 +11,7 @@
 #include <ctime>
 #include <expected>
 #include <format>
+#include <fstream>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/eventfd.h>
@@ -104,8 +105,8 @@ static void onSigXcpu(int /*sig*/) {
 }
 
 // A forked child (exec, Xwayland, hyprutils CProcess) starts SCHED_OTHER nice 0 by
-// SCHED_RESET_ON_FORK; give it back the soft RTTIME limit the process started with (the lowered
-// hard limit cannot be raised again), and forget the parent's tids.
+// SCHED_RESET_ON_FORK; give it back the RTTIME limits the process started with (except a hard limit
+// lowered for rtkit, which cannot be raised again), and forget the parent's tids.
 static void onForkChild() {
     for (auto& slot : g_slots) {
         slot.state.store(SLOT_FREE);
@@ -284,6 +285,36 @@ static bool taskInThisProcess(pid_t tid) {
     return tid > 0 && access(std::format("/proc/self/task/{}", tid).c_str(), F_OK) == 0;
 }
 
+// Blocked in the kernel right now. A thread promoted while asleep wakes up as a realtime one, which
+// is what zeroes the realtime CPU time the kernel has counted for it (see settleBudget).
+static bool isAsleep(pid_t tid) {
+    std::ifstream f(std::format("/proc/self/task/{}/stat", tid));
+    std::string   line;
+    if (!std::getline(f, line))
+        return false;
+    const auto CLOSE = line.rfind(')'); // the comm may hold spaces and parentheses
+    return CLOSE != std::string::npos && CLOSE + 2 < line.size() && (line[CLOSE + 2] == 'S' || line[CLOSE + 2] == 'D');
+}
+
+// The kernel zeroes a thread's RLIMIT_RTTIME count (rt.timeout) only when it wakes up as a realtime
+// thread: not when it is demoted or promoted, nor when it sleeps at SCHED_OTHER. A thread that was
+// demoted after 50 ms would therefore be over the soft limit again at its first tick after a
+// re-promotion. So the calling thread, just made realtime, blocks once.
+static void settleBudget() {
+    const timespec NAP{.tv_sec = 0, .tv_nsec = 100'000};
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &NAP, nullptr);
+}
+
+static SRealtimeLimits currentLimits() {
+    SRealtimeLimits out;
+    rlimit          lim{};
+    if (getrlimit(RLIMIT_RTPRIO, &lim) == 0)
+        out.rtprio = lim.rlim_cur;
+    if (getrlimit(RLIMIT_RTTIME, &lim) == 0)
+        out.rttimeHard = lim.rlim_max;
+    return out;
+}
+
 static std::string formatUs(uint64_t us) {
     if (us == LIMIT_INFINITY)
         return "unlimited";
@@ -297,6 +328,10 @@ static double threadCpuMs() {
 }
 
 // ---- CScheduler ----
+
+static constexpr std::chrono::milliseconds AWAKE_RETRY{25};
+static constexpr std::string_view          GRANT_HINT =
+    "To allow realtime safely: no hard RLIMIT_RTTIME, and a limits.d line such as \"<user> - rtprio 20\", then reboot (docs/openxr/14-realtime-scheduling.md §4)";
 
 CScheduler::CScheduler() : m_eventFd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
     g_notifyFd.store(m_eventFd.get(), std::memory_order_release);
@@ -313,6 +348,10 @@ Hyprutils::Memory::CUniquePointer<CScheduler>& Realtime::scheduler() {
 
 void CScheduler::setLogSink(LogSink sink) {
     m_sink = std::move(sink);
+}
+
+void CScheduler::setProcessKind(eProcessKind kind) {
+    m_kind = kind;
 }
 
 void CScheduler::log(eLogLevel level, std::string_view text) const {
@@ -436,6 +475,20 @@ bool CScheduler::ensureSafetyNet(bool viaRtkit) {
     return true;
 }
 
+std::string CScheduler::refusalText(eRealtimePath path, const SRealtimeLimits& limits, int prio) const {
+    if (path == PATH_REFUSED_HARD_LIMIT)
+        return std::format("refused for safety: this process has a hard RLIMIT_RTTIME of {}, so one long kernel call would get it SIGKILLed", formatUs(limits.rttimeHard));
+    return std::format("refused for safety: RLIMIT_RTPRIO is {}, priority {} needs at least that; rtkit is not used because it requires a hard RLIMIT_RTTIME, where one long "
+                       "kernel call gets the process SIGKILLed",
+                       limits.rtprio, prio);
+}
+
+// realtime although the rules no longer allow it: something in this process (a library asking rtkit
+// for itself) lowered the hard RLIMIT_RTTIME after we were promoted
+bool CScheduler::mustLeaveRealtime() const {
+    return m_kind == PROCESS_ESSENTIAL && currentLimits().rttimeHard != LIMIT_INFINITY;
+}
+
 void CScheduler::restoreNormal(int slot) {
     const pid_t TID = g_slots[slot].tid.load();
     if (isRealtimeNow(TID))
@@ -470,7 +523,13 @@ void CScheduler::promote(int slot) {
     if (!s.state.compare_exchange_strong(expect, RTNOW ? SLOT_REALTIME : SLOT_ACTIVE))
         return; // demoted meanwhile
 
-    if (m_mode != MODE_REALTIME && RTNOW) {
+    // a refusal also takes realtime away from a thread that has it (inherited from chrt, or the hard
+    // limit was lowered since)
+    const auto LIMITS = currentLimits();
+    const auto PATH   = choosePath(m_kind, LIMITS, PRIO);
+    t.refused         = m_mode == MODE_REALTIME && isRefusal(PATH);
+
+    if ((m_mode != MODE_REALTIME || t.refused) && RTNOW) {
         expect = SLOT_REALTIME;
         if (s.state.compare_exchange_strong(expect, SLOT_ACTIVE))
             rawSetScheduler(TID, SCHED_OTHER | SCHED_RESET_ON_FORK, 0);
@@ -508,21 +567,23 @@ void CScheduler::promote(int slot) {
     // 3. realtime
     std::string rtErr;
     t.rtVia = VIA_NONE;
-    if (m_mode == MODE_REALTIME && t.backoff.gaveUp())
+    if (t.refused)
+        rtErr = refusalText(PATH, LIMITS, PRIO);
+    else if (m_mode == MODE_REALTIME && t.backoff.gaveUp())
         rtErr = std::format("gave up after {} demotions within an hour", t.backoff.recentDemotions(CRepromoteBackoff::Clock::now()));
     else if (m_mode == MODE_REALTIME) {
-        rlimit rtprio{};
-        getrlimit(RLIMIT_RTPRIO, &rtprio);
-        const bool DIRECT = rtprio.rlim_cur == RLIM_INFINITY || rtprio.rlim_cur >= sc<rlim_t>(PRIO);
-        if (DIRECT && ensureSafetyNet(false)) {
+        if (PATH == PATH_DIRECT && ensureSafetyNet(false)) {
             s.state.store(SLOT_REALTIME);
             if (rawSetScheduler(TID, SCHED_FIFO | SCHED_RESET_ON_FORK, PRIO) == 0) {
                 t.rtVia     = VIA_DIRECT;
                 t.grantPrio = PRIO;
+                // through rtkit, waiting for its reply does this
+                if (TID == currentTid())
+                    settleBudget();
             } else
                 rtErr = std::format("sched_setscheduler(SCHED_FIFO {}): {}", PRIO, std::strerror(errno));
         }
-        if (t.rtVia == VIA_NONE) {
+        if (t.rtVia == VIA_NONE && m_kind == PROCESS_DISPOSABLE) {
             const int RTPRIO = clampRtPriority(PRIO, rtkitProps().maxRealtimePriority);
             if (!ensureSafetyNet(true))
                 rtErr = "could not set RLIMIT_RTTIME, which rtkit requires";
@@ -548,8 +609,10 @@ void CScheduler::promote(int slot) {
     if (t.rtVia != VIA_NONE)
         line += std::format(" — realtime via {}, RLIMIT_RTTIME soft {} / hard {}", viaName(t.rtVia), formatUs(g_softUs.load()), formatUs(g_hardUs.load()));
     else if (m_mode == MODE_REALTIME)
-        line += std::format(" — realtime unavailable ({})", rtErr);
+        line += std::format(" — realtime {} ({})", t.refused ? "not taken" : "unavailable", rtErr);
     line += t.niceVia != VIA_NONE ? std::format("; nice via {}", viaName(t.niceVia)) : std::format("; nice unavailable ({})", niceErr);
+    if (t.refused)
+        line += std::format(". {}", GRANT_HINT);
     // logged when it changes (a re-promotion after a SCHED_OTHER section is routine and silent)
     if (line != t.reported)
         log(t.rtVia == VIA_NONE && m_mode == MODE_REALTIME ? LOG_WARN : LOG_INFO, line);
@@ -615,6 +678,10 @@ int CScheduler::service() {
                 handleDemotion(i, std::format("SIGXCPU — over {} of realtime CPU without sleeping{}", formatUs(g_softUs.load()), NEWSIG ? "" : " (signal already counted)"));
                 break;
             case SLOT_REALTIME:
+                if (WATCH && mustLeaveRealtime()) {
+                    promote(i); // demotes, and says why
+                    break;
+                }
                 // rtkit's watchdog (or anything else) may take it away without a signal
                 if (WATCH && !isRealtimeNow(s.tid.load())) {
                     uint8_t expect = SLOT_REALTIME;
@@ -624,6 +691,13 @@ int CScheduler::service() {
                 break;
             case SLOT_ACTIVE:
                 if (t.retryAt && NOW >= *t.retryAt) {
+                    // see settleBudget: another thread is promoted while it sleeps, so its next
+                    // wakeup clears what it had used before the demotion
+                    const pid_t TID = s.tid.load();
+                    if (t.afterDemotion && TID != currentTid() && taskInThisProcess(TID) && !isAsleep(TID)) {
+                        t.retryAt = NOW + AWAKE_RETRY;
+                        break;
+                    }
                     if (t.afterDemotion)
                         log(LOG_INFO, std::format("realtime: {} (tid {}): re-promoting after a demotion", s.name.load(), s.tid.load()));
                     t.afterDemotion = false;
@@ -686,6 +760,7 @@ std::vector<SThreadStatus> CScheduler::status() const {
             .gaveUp    = t.backoff.gaveUp(),
             .guarded   = STATE == SLOT_GUARDED,
             .live      = describeLive(s.tid.load()),
+            .refused   = t.refused,
             .lastError = t.lastError,
         });
     }
@@ -694,7 +769,9 @@ std::vector<SThreadStatus> CScheduler::status() const {
 
 std::string CScheduler::describe(std::string_view indent) const {
     std::string out;
+    bool        refused = false;
     for (const auto& T : status()) {
+        refused = refused || T.refused;
         out += std::format("{}{} (tid {}): {}; realtime {}, nice {}", indent, T.name, T.tid, T.live, viaName(T.rtVia), viaName(T.niceVia));
         if (T.demotions)
             out += std::format(", {} demotions{}", T.demotions, T.gaveUp ? " (gave up on realtime)" : "");
@@ -704,6 +781,8 @@ std::string CScheduler::describe(std::string_view indent) const {
             out += std::format(" ({})", T.lastError);
         out += "\n";
     }
+    if (refused)
+        out += std::format("{}{}\n", indent, GRANT_HINT);
     if (g_limitsSet.load())
         out += std::format("{}RLIMIT_RTTIME soft {} / hard {}, SIGXCPU {}\n", indent, formatUs(g_softUs.load()), formatUs(g_hardUs.load()), g_sigxcpu.load());
     if (m_lastSection)

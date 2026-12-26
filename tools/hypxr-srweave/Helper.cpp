@@ -535,6 +535,9 @@ int CHelper::run() {
     // The one-off device/runtime bring-up below runs at SCHED_OTHER rather than on that budget.
     auto& rt = Realtime::scheduler();
     rt->setLogSink([](Realtime::eLogLevel, std::string_view text) { Log::line(text); });
+    // rtkit's realtime can end in SIGKILL (a hard RLIMIT_RTTIME): acceptable here, not in the
+    // compositor. A killed helper is a moment of 2D, and the second one comes back at nice -15.
+    rt->setProcessKind(Realtime::PROCESS_DISPOSABLE);
     rt->setMode(m_opts.realtime);
     rt->addCurrentThread("sr weave", Realtime::PRIO_SR_WEAVE);
     {
