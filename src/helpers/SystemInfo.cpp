@@ -8,6 +8,7 @@
 #include "../render/OpenGL.hpp"
 #include "../config/ConfigManager.hpp"
 #include "../state/MonitorState.hpp"
+#include "../managers/SchedulingManager.hpp"
 
 #include <hyprutils/string/String.hpp>
 
@@ -229,6 +230,10 @@ std::string SystemInfo::getSystemInfo() {
             result += "error";
     }
     result += "\n\n";
+
+    // HypXRland: what the latency-critical threads actually run at (docs/openxr/14-realtime-scheduling.md)
+    result += Scheduling::mgr()->describe();
+    result += "\n";
 
     if (std::ifstream file("/etc/os-release"); file.is_open()) {
         std::stringstream buffer;

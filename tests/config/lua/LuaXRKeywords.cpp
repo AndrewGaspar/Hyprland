@@ -212,6 +212,15 @@ TEST(ConfigLuaFeatures, stereoSrIsAdvertised) {
     EXPECT_EQ(fx.errors(), "");
 }
 
+TEST(ConfigLuaFeatures, realtimeSchedulingIsAdvertised) {
+    CXRLuaFixture fx;
+
+    fx.run(R"LUA(
+        assert(hl.features.realtime_scheduling == true, "hl.features.realtime_scheduling is not true")
+    )LUA");
+    EXPECT_EQ(fx.errors(), "");
+}
+
 // A config scribbling on the table only affects its own run: the next reload starts clean.
 TEST(ConfigLuaFeatures, writesDoNotSurviveAReload) {
     CXRLuaFixture fx;

@@ -274,7 +274,8 @@ static int hlVersion(lua_State* L) {
 // config surface a shared config might use; never remove one while the feature still exists.
 // Configs test it as `if hl.features and hl.features.<name> then ... end`.
 static constexpr std::array LUA_CONFIG_FEATURES = {
-    "stereo_sr", // monitor `stereo = "sr"` + the stereo_sr:* options (docs/openxr/13-stereo-sr.md)
+    "stereo_sr",           // monitor `stereo = "sr"` + the stereo_sr:* options (docs/openxr/13-stereo-sr.md)
+    "realtime_scheduling", // misc:realtime_scheduling (docs/openxr/14-realtime-scheduling.md)
 };
 
 static int hlGetPlugins(lua_State* L) {
