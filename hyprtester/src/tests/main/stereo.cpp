@@ -2114,7 +2114,8 @@ TEST_CASE(stereoSrCaptureIsNotWoven) {
 // The compositor's CPU and GPU time per frame for each configuration is logged, not asserted (the
 // container shares its GPU with whatever else runs).
 TEST_CASE(stereoSrSameFrameAndReweave) {
-    constexpr const char* SR_MON = "HYPRTEST-SR";
+    constexpr const char* SR_MON     = "HYPRTEST-SR";
+    constexpr const char* MIRROR_MON = "HYPRTEST-SR-MIRROR";
     const std::string     FAKE   = binaryDir + "/../tools/hypxr-srweave/hypxr-srweave-fake";
     if (access(FAKE.c_str(), X_OK) != 0) {
         NLog::log("{}{} not built: skipping the stereo:sr same-frame case", Colors::YELLOW, FAKE);
@@ -2219,16 +2220,42 @@ TEST_CASE(stereoSrSameFrameAndReweave) {
         return waitForMonitorPresent(SR_MON, true) && srWait("srHelper", "ready");
     };
 
+    // a mirror is not in the monitor list, so `output remove` cannot name it: remove the monitor it
+    // mirrors first (the slow-helper part below re-creates that one anyway), then the plain monitor
+    // the mirror has become
+    const auto listed     = [&](const char* name) { return getFromSocket("/monitors all").contains(std::format("Monitor {} (", name)); };
+    const auto dropMirror = [&]() {
+        if (!listed(MIRROR_MON))
+            return true;
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        for (int i = 0; i < 50 && listed(SR_MON); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        const auto REMOVED = getFromSocket(std::format("/output remove {}", MIRROR_MON));
+        for (int i = 0; i < 50 && listed(MIRROR_MON); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!listed(MIRROR_MON))
+            return true;
+        NLog::log("{}{} is still there (output remove: '{}'):\n{}", Colors::YELLOW, MIRROR_MON, REMOVED, getFromSocket("/monitors all"));
+        return false;
+    };
+
     OK(getFromSocket(
         std::format("/eval hl.config({{ stereo_sr = {{ helper = '{}', lens_on_delay_ms = 100, lens_off_delay_ms = 800, present_wait_us = 8000, reweave = true }} }})", FAKE)));
     CScopeGuard guard = {[&]() {
         Tests::killAllWindows();
+        dropMirror();
         getFromSocket(std::format("/output remove {}", SR_MON));
         getFromSocket("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', 'ok')");
+        getFromSocket("/dismissnotify");
         getFromSocket("/eval hl.config({ stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, present_wait_us = 4000, reweave = true } })");
     }};
 
     ASSERT(setup("ok"), true);
+    // a toast (the "started without start-hyprland" one when this case runs first) damages the
+    // monitor while it is up: no re-weave under it
+    getFromSocket("/dismissnotify");
     EXPECT(monitorField(SR_MON, "srProtocol"), std::string("2"));
     ASSERT(fakeAlive(monitorField(SR_MON, "srHelperPid")), true);
 
@@ -2279,6 +2306,28 @@ TEST_CASE(stereoSrSameFrameAndReweave) {
         EXPECT((W1 - W0) > (R1 - R0), true);
     }
 
+    // a mirror of the weaving monitor needs its copy buffer on every frame, as a capture does
+    // (§13.6): no re-weave then, so the copy holds the newest composite, and the same-frame present
+    // still holds with the copy drawn between the GPU wait and the present
+    {
+        OK(getFromSocket(std::format("/eval hl.monitor({{ output = '{}', mode = '{}', position = 'auto-right', scale = '1', mirror = '{}' }})", MIRROR_MON, CONTROL_MODE, SR_MON)));
+        OK(getFromSocket(std::format("/output create headless {}", MIRROR_MON)));
+        // the mirror is in place once the re-weaves stop
+        bool settled = false;
+        for (int i = 0; i < 30 && !settled; ++i) {
+            const auto R0 = num("srReweaves");
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            settled = num("srReweaves") == R0;
+        }
+        EXPECT(settled, true);
+        const auto MIRRORED = measure("mirrored: a copy buffer every frame", 2000);
+        EXPECT(MIRRORED.woven >= 60, true);
+        EXPECT(MIRRORED.reweaves, 0);
+        EXPECT(MIRRORED.sameFrame * 10 >= MIRRORED.woven * 9, true);
+        EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
+        EXPECT(dropMirror(), true);
+    }
+
     // a helper that always misses the budget: still woven, never lost, shown one refresh behind
     Tests::killAllWindows();
     Tests::waitUntilWindowsN(0);
@@ -2293,6 +2342,7 @@ TEST_CASE(stereoSrSameFrameAndReweave) {
     const auto SLOW = measure("slow helper (30 ms per weave)", 2000);
     EXPECT(SLOW.woven >= 60, true);
     EXPECT(SLOW.sameFrame * 10 <= SLOW.woven, true);
+    EXPECT(SLOW.reweaves > 0, true); // an unchanged scene still re-weaves (nothing left over from the mirror)
     EXPECT(monitorField(SR_MON, "srLateStreak"), std::string("3"));
     EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
     EXPECT(monitorField(SR_MON, "srWeaving"), std::string("true"));
