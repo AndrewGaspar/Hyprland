@@ -23,7 +23,9 @@ namespace SrWeave {
         int lateStreakLimit = 3;
         // VRR stays off this long after stereo content was last wanted, so a 3D film with short 2D
         // interludes does not flip adaptive sync (a commit of its own) at every lens transition
-        int64_t vrrHoldMs = 10000;
+        int64_t vrrHoldMs         = 10000;
+        int     notifyAfterLosses = 2;      // this many losses in a row: the respawn did not help, tell the user
+        int64_t notifyIntervalMs  = 300000; // ...and never more often than this
     };
 
     // what one frame on a weaving output does (docs/openxr/13-stereo-sr.md §5.3)
@@ -126,6 +128,13 @@ namespace SrWeave {
         // depends on frames (weaving, a lens request standing) or nothing is held
         std::optional<int64_t> nextGateChangeAtMs(int64_t nowMs) const;
 
+        // --- the user-visible failure notice ---
+        // after onLost()/disable(): whether to show the one desktop notification for this run of
+        // failures — notifyAfterLosses in a row (the immediate respawn did not help) or disabled,
+        // once per run (a helper READY for stableResetMs ends a run), at most once per
+        // notifyIntervalMs. A first, recovered loss never notifies.
+        bool takeFailureNotice(int64_t nowMs);
+
         // --- weave flow control ---
         void   onWeaveSent(int64_t nowMs);
         void   onWeaveDone();
@@ -161,6 +170,11 @@ namespace SrWeave {
         int64_t             m_unwantSince  = 0;
         bool                m_haveLastWant = false; // m_lastWantAt is valid
         int64_t             m_lastWantAt   = 0;     // the last frame that wanted 3D and could weave
+
+        bool                m_noticeArmed     = true; // this run of failures has not been notified yet
+        bool                m_haveNoticed     = false;
+        int64_t             m_lastNoticeAt    = 0;
+        bool                m_disabledNoticed = false;
 
         std::deque<int64_t> m_sentAt;
     };

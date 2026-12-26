@@ -419,3 +419,73 @@ TEST(SrWeaveGates, ALostHelperHoldsForTheOffDelayOnly) {
     EXPECT_FALSE(frames(s, 400, 3000, true)); // not READY: wanting does not extend the hold
     EXPECT_EQ(s.gates(3000), VRRONLY);
 }
+
+// --- the failure notice --------------------------------------------------------------------
+
+TEST(SrWeaveNotice, NotOnAFirstRecoveredLoss) {
+    auto s = readyState();
+    s.onLost(1000);
+    EXPECT_FALSE(s.takeFailureNotice(1000));
+    s.onSpawned(1000);
+    s.onReady(1500);
+    EXPECT_FALSE(s.takeFailureNotice(1500));
+}
+
+TEST(SrWeaveNotice, OncePerRunOfFailuresAndRateLimited) {
+    SWeavePolicy p;
+    CWeaveState  s{p};
+    int64_t      now     = 0;
+    int          notices = 0;
+    // a helper that cannot start, retried for ten minutes
+    while (now < 600000) {
+        if (s.shouldSpawn(now)) {
+            s.onSpawned(now);
+            s.onLost(now);
+            notices += s.takeFailureNotice(now);
+        }
+        now += 100;
+    }
+    EXPECT_GT(s.consecutiveLosses(), 10);
+    EXPECT_EQ(notices, 1); // one run of failures, one notice
+
+    // it comes up and stays up a while: the next run may notify again, but only after the interval
+    s.onSpawned(now);
+    s.onReady(now);
+    now += p.stableResetMs;
+    s.onLost(now);
+    EXPECT_FALSE(s.takeFailureNotice(now)); // one loss
+    s.onSpawned(now);
+    s.onLost(now + 10);
+    EXPECT_TRUE(s.takeFailureNotice(now + 10)); // two in a row, and the last notice is > 5 min ago
+    s.onSpawned(now + 20);
+    s.onLost(now + 30);
+    EXPECT_FALSE(s.takeFailureNotice(now + 30));
+}
+
+TEST(SrWeaveNotice, IntervalAppliesAcrossRuns) {
+    SWeavePolicy p;
+    p.stableResetMs = 1000;
+    CWeaveState s{p};
+    const auto  CRASHLOOP = [&](int64_t at) {
+        bool any = false;
+        for (int i = 0; i < 3; ++i) {
+            s.onSpawned(at + i);
+            s.onLost(at + i);
+            any = s.takeFailureNotice(at + i) || any;
+        }
+        return any;
+    };
+    EXPECT_TRUE(CRASHLOOP(0));
+    s.onSpawned(10);
+    s.onReady(10);
+    s.onLost(2000);                // stable: a new run
+    EXPECT_FALSE(CRASHLOOP(2001)); // ...but within five minutes of the last notice
+}
+
+TEST(SrWeaveNotice, DisabledSaysSoOnce) {
+    auto s = readyState();
+    s.onLost(100);
+    s.disable();
+    EXPECT_TRUE(s.takeFailureNotice(100));
+    EXPECT_FALSE(s.takeFailureNotice(400000));
+}

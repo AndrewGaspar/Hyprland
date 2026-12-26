@@ -152,8 +152,9 @@ namespace SrWeave {
         int64_t                        nowMs() const;
         std::string                    tag() const;
 
-        // gates
+        // gates and notices
         void                           queueGateUpdate();
+        void                           notifyIfDue(const std::string& reason);
 
         PHLMONITORREF                  m_monitor;
         CWeaveState                    m_state;
