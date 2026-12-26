@@ -85,8 +85,15 @@ namespace SrWeave {
         SPresent takePresent(bool gpuWait);
         // after the frame went out: drives the lens (ON only behind a woven frame, OFF only behind 2D)
         void framePresented(const SPresent& presented);
-        // weaving, or a debounce running: keep frames coming every vblank
+        // weaving, or a debounce running: keep frames coming
         bool wantsContinuousFrames() const;
+        // renderMonitor's tail, after every frame on this output: keeps the frames coming while
+        // wantsContinuousFrames(). At a fixed refresh that is every vblank. Under VRR in 3D
+        // (docs/openxr/13-stereo-sr.md §5.6) content frames come from damage as on any monitor,
+        // and one timer re-weaves when no frame came for 1 / stereo_sr:vrr_min_hz.
+        void scheduleNextFrame();
+        // this output's weave is paced for VRR: VRR in 3D is allowed and adaptive sync is on
+        bool vrrPacing() const;
         // the frame being rendered re-weaves (frameKind's answer)
         bool frameReweaves() const;
 
@@ -148,6 +155,9 @@ namespace SrWeave {
         bool                           haveReweaveSource() const;
         void                           waitForWeave(uint64_t frameId, int64_t budgetUs);
         uint64_t                       targetPresentNs(bool sameFrame) const;
+        bool                           computeVrrPacing() const;
+        double                         vrrMinHz() const;
+        void                           onPacingTimer();
 
         int64_t                        nowMs() const;
         std::string                    tag() const;
@@ -174,6 +184,14 @@ namespace SrWeave {
         CHyprSignalListener            m_dpmsListener;
         CHyprSignalListener            m_presentedListener;
         int64_t                        m_lastPresentNs = 0;    // CLOCK_MONOTONIC, the output's last vblank
+        // VRR in 3D (§5.6): decided per frame in beginFrame; the re-weave timer; when the last
+        // frame went out (steady µs); the send time of a same-frame weave whose presentation is
+        // still to come, and the measured commit-to-scanout estimate it feeds
+        bool                           m_vrrPacing = false;
+        SP<CEventLoopTimer>            m_pacingTimer;
+        int64_t                        m_lastFrameUs = 0;
+        int64_t                        m_vrrSubmitNs = 0;
+        std::optional<int64_t>         m_vrrLatencyNs;
         bool                           m_gpuWait       = true; // the renderer's last takePresent capability
         uint32_t                       m_seq           = 0;
         bool                           m_reportedSpawn = false;

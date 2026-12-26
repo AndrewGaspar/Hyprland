@@ -3048,12 +3048,13 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
         pMonitor->m_tearingState.busy = true;
 
     // stereo:sr: a woven picture depends on where the viewer's eyes are, so a weaving monitor
-    // presents every refresh even when nothing on it changed, and a debounce that is running needs
-    // the frame that ends it (docs/openxr/13-stereo-sr.md §5.3). Scheduled, not damaged: an
-    // unchanged scene is re-woven, not composited again. The first weaving frame of a run gets its
-    // full repaint from beginFrame's FULL answer.
-    if UNLIKELY (pMonitor->m_srWeave && pMonitor->m_srWeave->wantsContinuousFrames())
-        pMonitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_RENDER_MONITOR);
+    // keeps presenting even when nothing on it changed, and a debounce that is running needs the
+    // frame that ends it (docs/openxr/13-stereo-sr.md §5.3): every refresh at a fixed refresh rate,
+    // or under VRR in 3D content frames as they come plus a re-weave at stereo_sr:vrr_min_hz (§5.6).
+    // Scheduled, not damaged: an unchanged scene is re-woven, not composited again. The first
+    // weaving frame of a run gets its full repaint from beginFrame's FULL answer.
+    if UNLIKELY (pMonitor->m_srWeave)
+        pMonitor->m_srWeave->scheduleNextFrame();
 
     if (*PDAMAGEBLINK || *PVFR == 0 || pMonitor->m_pendingFrame)
         pMonitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_RENDER_MONITOR);

@@ -193,9 +193,19 @@ CWeaveController::CWeaveController(PHLMONITOR monitor) : m_monitor(monitor) {
         queueGateUpdate();
     });
 
-    // the vblank clock the weave's target time is predicted from
-    m_presentedListener = monitor->m_events.presented.listen(
-        [this](const Time::steady_tp& when) { m_lastPresentNs = sc<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count()); });
+    // VRR in 3D (§5.6): the re-weave that keeps the weave following the eyes while no content
+    // frame comes. One timer, re-armed lazily: it never stacks frames
+    m_pacingTimer = makeShared<CEventLoopTimer>(std::nullopt, [this](SP<CEventLoopTimer> self, void* data) { onPacingTimer(); }, nullptr);
+    g_pEventLoopManager->addTimer(m_pacingTimer);
+
+    // the vblank clock the weave's target time is predicted from; under VRR also the measured
+    // commit-to-scanout time of same-frame weaves
+    m_presentedListener = monitor->m_events.presented.listen([this](const Time::steady_tp& when) {
+        m_lastPresentNs = sc<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count());
+        if (m_vrrSubmitNs > 0)
+            m_vrrLatencyNs = vrrUpdateLatencyNs(m_vrrLatencyNs, m_lastPresentNs - m_vrrSubmitNs, 50'000'000);
+        m_vrrSubmitNs = 0;
+    });
 
     LOG(Log::DEBUG, "{}: stereo:sr enabled, starting the weave helper", tag());
     spawn();
@@ -207,6 +217,8 @@ CWeaveController::~CWeaveController() {
             g_pEventLoopManager->removeTimer(m_spawnTimer);
         if (m_gateTimer && g_pEventLoopManager)
             g_pEventLoopManager->removeTimer(m_gateTimer);
+        if (m_pacingTimer && g_pEventLoopManager)
+            g_pEventLoopManager->removeTimer(m_pacingTimer);
 
         // the helper exits on SHUTDOWN or on EOF, withdrawing its lens request on the way out;
         // the reaper only matters if it is wedged
@@ -648,15 +660,19 @@ bool CWeaveController::beginFrame(bool want3D) {
 
     static auto  PONDELAY  = CConfigValue<Config::INTEGER>("stereo_sr:lens_on_delay_ms");
     static auto  POFFDELAY = CConfigValue<Config::INTEGER>("stereo_sr:lens_off_delay_ms");
+    static auto  PVRRIN3D  = CConfigValue<Config::BOOL>("stereo_sr:vrr_in_3d");
+    const auto   MON       = m_monitor.lock();
     SWeavePolicy policy;
     policy.lensOnDelayMs  = *PONDELAY;
     policy.lensOffDelayMs = *POFFDELAY;
+    // VRR in 3D only where the user wants VRR on this monitor; the fallback (and a monitor with VRR
+    // off) keeps VRR off while weaving and for the hold after it (§5.4)
+    policy.vrrIn3D = *PVRRIN3D && MON && MON->configuredVRR() != 0;
     m_state.setPolicy(policy);
 
     if (m_state.stalled(NOW))
         lost(std::format("no WEAVE_DONE for {} ms", policy.stallMs));
 
-    const auto MON = m_monitor.lock();
     if (MON && m_ringsReady && !m_modeWarned && !canWeave() && m_status.state == STATE_READY) {
         m_modeWarned = true;
         LOG(Log::WARN, "{}: mode {}x{} (transform {}) is not the panel's native {}x{} unrotated — staying 2D", tag(), sc<int>(MON->m_pixelSize.x), sc<int>(MON->m_pixelSize.y),
@@ -668,6 +684,9 @@ bool CWeaveController::beginFrame(bool want3D) {
     m_frameWeave        = 0;
 
     const bool WEAVES = m_state.beginFrame(NOW, want3D, canWeave());
+    m_vrrPacing       = computeVrrPacing();
+    m_lastFrameUs     = nowUs(); // the re-weave deadline under VRR runs from the start of the last frame
+    m_vrrSubmitNs     = 0;       // a weave whose frame was never presented (a failed commit) measures nothing
 
     // a woven frame is only good for the moment it was woven for: once weaving stops, finished
     // outputs go back to the ring so the next 3D session cannot open on a stale one, and the last
@@ -766,10 +785,19 @@ uint64_t CWeaveController::targetPresentNs(bool sameFrame) const {
     const auto REFRESH = MON && MON->m_refreshRate > 0 ? MON->m_refreshRate : 60.0;
     const auto PERIOD  = sc<int64_t>(1e9 / REFRESH);
     const auto NOWNS   = sc<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    const bool RECENT  = m_lastPresentNs > 0 && NOWNS >= m_lastPresentNs && NOWNS - m_lastPresentNs < 1'000'000'000;
+
+    // VRR (§5.6): there is no vblank grid. Scanout starts as soon as the commit's GPU work is done
+    // (the measured commit-to-scanout time), but not before one refresh period of the mode after
+    // the last scanout. One behind: the next frame shows it, at the latest one re-weave later.
+    if (m_vrrPacing) {
+        const auto AT = vrrTargetPresentNs(NOWNS, RECENT ? m_lastPresentNs : 0, PERIOD, m_vrrLatencyNs.value_or(0));
+        return sc<uint64_t>(sameFrame ? AT : AT + (vrrWeaveIntervalUs(vrrMinHz()) * 1000));
+    }
 
     // the next vblank on the output's own clock when it presented recently, else one refresh out
     int64_t next = NOWNS + PERIOD;
-    if (m_lastPresentNs > 0 && NOWNS >= m_lastPresentNs && NOWNS - m_lastPresentNs < 1'000'000'000)
+    if (RECENT)
         next = m_lastPresentNs + (((NOWNS - m_lastPresentNs) / PERIOD) + 1) * PERIOD;
 
     // same frame: this commit is on the panel at the next vblank; one behind: the next frame's is
@@ -813,6 +841,8 @@ void CWeaveController::submit(const SFrameSlots& slots, CFileDescriptor&& acquir
     m_frameWeave = w.frameId;
     m_sentUs.emplace_back(w.frameId, nowUs());
     m_state.onWeaveSent(nowMs());
+    // its presentation, a moment from now, measures the commit-to-scanout time under VRR
+    m_vrrSubmitNs = m_vrrPacing && SAMEFRAME ? sc<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
 }
 
 void CWeaveController::waitForWeave(uint64_t frameId, int64_t budgetUs) {
@@ -990,25 +1020,98 @@ bool CWeaveController::wantsContinuousFrames() const {
     return m_state.weaving() || m_state.transitionPending();
 }
 
+bool CWeaveController::computeVrrPacing() const {
+    const auto MON = m_monitor.lock();
+    if (!MON || !MON->m_output || !m_state.policy().vrrIn3D)
+        return false;
+    // adaptive sync as committed; an output the user created (headless, nested) has no vblank to
+    // give up and counts as VRR whenever VRR is configured, as Hyprland's m_vrrActive says
+    return MON->m_output->state->state().adaptiveSync || (MON->m_createdByUser && MON->m_vrrActive);
+}
+
+bool CWeaveController::vrrPacing() const {
+    return m_vrrPacing;
+}
+
+double CWeaveController::vrrMinHz() const {
+    static auto PMINHZ = CConfigValue<Config::INTEGER>("stereo_sr:vrr_min_hz");
+    const auto  MON    = m_monitor.lock();
+    // the panel's VRR range is not known here: aquamarine reports only vrr_capable, and the range
+    // (EDID range limits / DisplayID adaptive-sync block, amdgpu's debugfs vrr_range) never reaches
+    // the compositor. So the rate is capped at the mode's refresh and not raised to a panel minimum.
+    return vrrWeaveHz(*PMINHZ, MON ? sc<double>(MON->m_refreshRate) : 0.0, std::nullopt);
+}
+
+void CWeaveController::scheduleNextFrame() {
+    const auto MON = m_monitor.lock();
+    if (!MON || !wantsContinuousFrames())
+        return;
+
+    // a fixed refresh: a woven picture depends on where the eyes are, so present every vblank
+    if (!m_vrrPacing) {
+        MON->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_RENDER_MONITOR);
+        return;
+    }
+
+    // VRR: damage brings content frames at once; the timer only covers a gap longer than the
+    // minimum weave interval, measured from the start of the last frame. A frame arms it only
+    // when it is idle; a frame that comes before it fires moves the deadline, which the timer reads
+    // when it fires (onPacingTimer). One timer, so frames never stack.
+    if (!m_pacingTimer->armed())
+        m_pacingTimer->updateTimeout(std::chrono::microseconds(std::max<int64_t>(1, vrrReweaveWaitUs(nowUs(), m_lastFrameUs, vrrMinHz()))));
+}
+
+void CWeaveController::onPacingTimer() {
+    const auto MON = m_monitor.lock();
+    if (!MON || !wantsContinuousFrames())
+        return;
+
+    m_vrrPacing = computeVrrPacing();
+    if (!m_vrrPacing) {
+        // VRR went away (vrr_in_3d off, a mode-2 output left fullscreen): one frame, and its tail
+        // goes back to scheduling every vblank
+        MON->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_RENDER_MONITOR);
+        return;
+    }
+
+    const auto HZ   = vrrMinHz();
+    const auto WAIT = vrrReweaveWaitUs(nowUs(), m_lastFrameUs, HZ);
+    if (WAIT > 0) {
+        m_pacingTimer->updateTimeout(std::chrono::microseconds(WAIT));
+        return;
+    }
+
+    // nothing came for a whole interval: a frame without damage, which re-weaves (§13.7). The timer
+    // is armed again as a backstop in case that frame never reaches scheduleNextFrame; when it
+    // does, the next firing measures from it.
+    MON->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_RENDER_MONITOR);
+    m_pacingTimer->updateTimeout(std::chrono::microseconds(vrrWeaveIntervalUs(HZ)));
+}
+
 std::string CWeaveController::describe(bool json) const {
     const char* HELPER = phaseName(m_state.phase());
     const char* REMOTE = stateName(m_status.state);
     const char* LENS   = lensName(m_status.lens);
     // the helper's weave thread is its main thread: read its scheduling live (docs/openxr/14-realtime-scheduling.md)
     const std::string SCHED = m_pid > 0 ? Realtime::describeLive(m_pid) : "none";
+    // how frames are kept coming while weaving (§5.6): "vblank" at a fixed refresh, "vrr" under VRR in 3D
+    const char*   PACING    = m_vrrPacing ? "vrr" : "vblank";
+    const double  MINHZ     = vrrMinHz();
+    const int64_t LATENCYUS = m_vrrLatencyNs.value_or(0) / 1000;
     if (json)
         return std::format(
             "\n    \"srHelper\": \"{}\",\n    \"srHelperPid\": {},\n    \"srHelperState\": \"{}\",\n    \"srWeaving\": {},\n    \"srLensRequested\": {},\n    "
             "\"srLens\": \"{}\",\n    \"srTracking\": {},\n    \"srPane\": \"{}x{}\",\n    \"srPanel\": \"{}x{}\",\n    \"srLosses\": {},\n    \"srGates\": \"{}\",\n    "
             "\"srProtocol\": {},\n    \"srFramesWoven\": {},\n    \"srSameFrame\": {},\n    \"srReweaves\": {},\n    \"srLateStreak\": {},\n    "
-            "\"srRttUs\": {},\n    \"srHelperSched\": \"{}\",",
+            "\"srRttUs\": {},\n    \"srHelperSched\": \"{}\",\n    \"srPacing\": \"{}\",\n    \"srVrrMinHz\": {:.2f},\n    \"srVrrLatencyUs\": {},",
             HELPER, m_pid, REMOTE, m_state.weaving() ? "true" : "false", m_state.lensOnRequested() ? "true" : "false", LENS, m_status.tracking, m_pane.width, m_pane.height,
             m_status.panelWidth, m_status.panelHeight, m_state.consecutiveLosses(), gatesName(m_gates), m_status.protocol, m_counters.woven, m_counters.sameFrame,
-            m_counters.reweaves, m_state.lateStreak(), m_counters.lastRttUs, SCHED);
+            m_counters.reweaves, m_state.lateStreak(), m_counters.lastRttUs, SCHED, PACING, MINHZ, LATENCYUS);
     return std::format("\n\tsr: helper {} (pid {}, {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, gates {}, losses {}{}\n\tsr frames: woven {} "
-                       "(same frame {}), re-weaves {}, last answer {} us{}",
+                       "(same frame {}), re-weaves {}, last answer {} us{}, pacing {}",
                        HELPER, m_pid, REMOTE, SCHED, m_state.weaving() ? "yes" : "no", m_state.lensOnRequested() ? "on" : "off", LENS, m_pane.width, m_pane.height,
                        m_status.panelWidth, m_status.panelHeight, gatesName(m_gates), m_state.consecutiveLosses(), m_lastLoss.empty() ? "" : std::format(" (last: {})", m_lastLoss),
                        m_counters.woven, m_counters.sameFrame, m_counters.reweaves, m_counters.lastRttUs,
-                       m_state.lateStreak() > 0 ? std::format(", {} late in a row", m_state.lateStreak()) : "");
+                       m_state.lateStreak() > 0 ? std::format(", {} late in a row", m_state.lateStreak()) : "",
+                       m_vrrPacing ? std::format("vrr (re-weave at {:.0f} Hz or more, commit to scanout {} us)", MINHZ, LATENCYUS) : std::string{PACING});
 }
