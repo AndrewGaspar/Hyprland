@@ -1825,6 +1825,11 @@ bool CMonitor::stereoBlocksVRR() const {
     return Monitor::Stereo::weavesOffscreen(m_stereoMode) && m_srWeave && m_srWeave->gates().noVRR;
 }
 
+int64_t CMonitor::configuredVRR() const {
+    static auto PVRR = CConfigValue<Config::INTEGER>("misc:vrr");
+    return m_activeMonitorRule.m_vrr.has_value() ? m_activeMonitorRule.m_vrr.value() : *PVRR;
+}
+
 // The pane geometry itself lives in StereoPacking.hpp as pure functions, so the gtests
 // (tests/output/StereoPacking.cpp) exercise the very expressions these accessors run.
 Vector2D CMonitor::stereoPackDivisor() const {

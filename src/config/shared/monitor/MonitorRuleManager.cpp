@@ -283,16 +283,14 @@ void CMonitorRuleManager::ensureMonitorStatus() {
 }
 
 void CMonitorRuleManager::ensureVRR(PHLMONITOR pMonitor) {
-    static auto PVRR = CConfigValue<Config::INTEGER>("misc:vrr");
-
     static auto ensureVRRForDisplay = [&](PHLMONITOR m) -> void {
         if (!m->m_output || m->m_createdByUser)
             return;
 
-        // stereo:sr: the weave is timed for a fixed refresh (its eye-position prediction targets
-        // the next vblank), so VRR is off while the panel weaves, is about to, or did so recently
-        // (CWeaveController's gates, docs/openxr/13-stereo-sr.md §5.4); in 2D the user's setting holds
-        const auto USEVRR = m->stereoBlocksVRR() ? 0 : m->m_activeMonitorRule.m_vrr.has_value() ? m->m_activeMonitorRule.m_vrr.value() : *PVRR;
+        // stereo:sr: with stereo_sr:vrr_in_3d (the default) the user's setting holds in 3D as well
+        // and the weave is paced for VRR (docs/openxr/13-stereo-sr.md §5.6). With it off, VRR is off
+        // while the panel weaves, is about to, or did so recently (CWeaveController's gates, §5.4)
+        const auto USEVRR = m->stereoBlocksVRR() ? 0 : m->configuredVRR();
 
         if (USEVRR == 0) {
             if (m->m_vrrActive) {

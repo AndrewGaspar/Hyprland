@@ -866,6 +866,14 @@ std::vector<SP<IValue>> Values::getConfigValues() {
                 {.min = 0, .max = 16000}),
         MS<Bool>("stereo_sr:reweave", "on a frame where nothing changed, weave the last composite again for the new eye position instead of compositing both eyes again",
                  true),
+        MS<Bool>("stereo_sr:vrr_in_3d",
+                 "keep VRR on while a stereo:sr panel shows 3D, when VRR is enabled for the monitor: new frames are shown as soon as they are ready and the panel is re-woven "
+                 "at least stereo_sr:vrr_min_hz times a second (false = VRR is off in 3D and for 10 s after)",
+                 true),
+        MS<Int>("stereo_sr:vrr_min_hz",
+                "with VRR on in 3D, the lowest weave rate: with no new frame for 1/this seconds the panel is re-woven for the viewer's new eye position (capped at the mode's "
+                "refresh rate)",
+                60, {.min = 1, .max = 1000}),
 
         /*
          * openxr:

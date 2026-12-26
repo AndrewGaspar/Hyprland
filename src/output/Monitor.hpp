@@ -364,6 +364,9 @@ namespace Monitor {
         bool stereoHoldsSoftwareCursor() const;
         bool stereoBlocksScanout() const; // direct scanout and the solitary fast path (and with it tearing)
         bool stereoBlocksVRR() const;
+        // the VRR mode the user asked for on this monitor: the rule's `vrr`, else misc:vrr (0 off,
+        // 1 on, 2 fullscreen, 3 fullscreen games and video), before any self-gate
+        int64_t configuredVRR() const;
         // take or drop the per-monitor software-cursor lock to match stereoHoldsSoftwareCursor();
         // the rule-apply paths and the stereo:sr weave controller's gate edges call it
         void updateStereoCursorLock();

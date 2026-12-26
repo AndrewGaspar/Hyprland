@@ -278,6 +278,7 @@ static constexpr std::array LUA_CONFIG_FEATURES = {
     "stereo_sr",           // monitor `stereo = "sr"` + the stereo_sr:* options (docs/openxr/13-stereo-sr.md)
     "stereo_sr_capture",   // stereo_sr:capture, added after stereo_sr (docs/openxr/13-stereo-sr.md §13.6)
     "stereo_sr_present",   // stereo_sr:present_wait_us + stereo_sr:reweave, same-frame present (§13.7)
+    "stereo_sr_vrr",       // stereo_sr:vrr_in_3d + stereo_sr:vrr_min_hz, VRR while weaving (§5.6)
     "realtime_scheduling", // misc:realtime_scheduling (docs/openxr/14-realtime-scheduling.md)
 };
 

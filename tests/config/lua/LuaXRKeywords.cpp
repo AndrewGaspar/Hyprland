@@ -234,6 +234,17 @@ TEST(ConfigLuaFeatures, stereoSrPresentIsAdvertised) {
     EXPECT_EQ(fx.errors(), "");
 }
 
+// VRR while weaving added two options together: one key covers both.
+TEST(ConfigLuaFeatures, stereoSrVrrIsAdvertised) {
+    CXRLuaFixture fx;
+
+    fx.run(R"LUA(
+        assert(hl.features.stereo_sr_vrr == true, "hl.features.stereo_sr_vrr is not true")
+        if hl.features and hl.features.stereo_sr_vrr then hl.config({ stereo_sr = { vrr_in_3d = false, vrr_min_hz = 48 } }) end
+    )LUA");
+    EXPECT_EQ(fx.errors(), "");
+}
+
 TEST(ConfigLuaFeatures, realtimeSchedulingIsAdvertised) {
     CXRLuaFixture fx;
 
