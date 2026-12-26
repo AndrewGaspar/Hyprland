@@ -212,6 +212,17 @@ TEST(ConfigLuaFeatures, stereoSrIsAdvertised) {
     EXPECT_EQ(fx.errors(), "");
 }
 
+// stereo_sr:capture came after the stereo_sr surface, so it has a key of its own.
+TEST(ConfigLuaFeatures, stereoSrCaptureIsAdvertised) {
+    CXRLuaFixture fx;
+
+    fx.run(R"LUA(
+        assert(hl.features.stereo_sr_capture == true, "hl.features.stereo_sr_capture is not true")
+        if hl.features and hl.features.stereo_sr_capture then hl.config({ stereo_sr = { capture = "sbs" } }) end
+    )LUA");
+    EXPECT_EQ(fx.errors(), "");
+}
+
 // A config scribbling on the table only affects its own run: the next reload starts clean.
 TEST(ConfigLuaFeatures, writesDoNotSurviveAReload) {
     CXRLuaFixture fx;
