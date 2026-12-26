@@ -1115,8 +1115,9 @@ if hl.features and hl.features.stereo_sr then
 end
 ```
 
-The `stereo_sr` key covers both the monitor field and the `stereo_sr` options below, except
-`capture`, which came later and has its own key: `hl.features.stereo_sr_capture`.
+The `stereo_sr` key covers both the monitor field and the `stereo_sr` options below, except the
+ones that came later and have a key of their own: `capture` (`hl.features.stereo_sr_capture`), and
+`present_wait_us` with `reweave` (`hl.features.stereo_sr_present`).
 
 **Tag windows.** Use exactly the tags `stereo:sbs` uses:
 - a window rule `stereo = "sbs"` (full-width side by side) or `stereo = "hsbs"` (half-width), with

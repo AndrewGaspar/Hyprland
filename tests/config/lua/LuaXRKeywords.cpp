@@ -223,6 +223,17 @@ TEST(ConfigLuaFeatures, stereoSrCaptureIsAdvertised) {
     EXPECT_EQ(fx.errors(), "");
 }
 
+// The same-frame present added two options together: one key covers both.
+TEST(ConfigLuaFeatures, stereoSrPresentIsAdvertised) {
+    CXRLuaFixture fx;
+
+    fx.run(R"LUA(
+        assert(hl.features.stereo_sr_present == true, "hl.features.stereo_sr_present is not true")
+        if hl.features and hl.features.stereo_sr_present then hl.config({ stereo_sr = { present_wait_us = 2000, reweave = false } }) end
+    )LUA");
+    EXPECT_EQ(fx.errors(), "");
+}
+
 // A config scribbling on the table only affects its own run: the next reload starts clean.
 TEST(ConfigLuaFeatures, writesDoNotSurviveAReload) {
     CXRLuaFixture fx;
