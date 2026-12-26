@@ -1169,3 +1169,40 @@ is weaving, the lens state, and the per-eye size.
 The wiki PR documenting `stereo = "sr"` and the `stereo_sr` section (now including `capture`,
 `present_wait_us` and `reweave`) is still to be written (AGENTS.md config rule). It goes with the
 existing `stereo:sbs` wiki PR.
+
+## 15. Weave thread scheduling and GPU queue priority
+
+The helper's only thread is its weave thread (protocol I/O and every weave). It uses the same
+shared code as the compositor, `src/helpers/realtime/` (`docs/openxr/14-realtime-scheduling.md`):
+
+- **CPU.** At the top of `CHelper::run()`, before any weave, the thread is promoted to realtime
+  priority 11 (`SCHED_FIFO` with `RLIMIT_RTPRIO`, else `SCHED_RR` via rtkit), over nice -15, with
+  `SCHED_RESET_ON_FORK` so the LeiaSR runtime's own threads start ordinary. The one-off bring-up
+  (`startup()`: Vulkan device, SR instance, lens) and the weaver creation run at `SCHED_OTHER`
+  inside `Realtime::CScopedNormalPolicy` and are timed in the log. The RLIMIT_RTTIME safety net
+  (SIGXCPU demotes, backoff re-promotes from the poll loop) is the same as the compositor's.
+- **Mode.** `--realtime 0|1|2`, which the compositor passes from `misc:realtime_scheduling` (only
+  when it is not the default 2). 0 also skips the GPU priority request.
+- **GPU.** `CVulkanContext::init()` asks for a global queue priority through `VK_KHR_global_priority`
+  (else `VK_EXT_global_priority`): realtime, then high, stepping down on `VK_ERROR_NOT_PERMITTED`
+  or `VK_ERROR_INITIALIZATION_FAILED`, else the default (medium). The weaver submits on this queue
+  (`SrWeaverCreateInfoVulkan.graphicsQueue` is ours), so the priority covers the whole weave. The
+  log says what the driver accepted: `GPU queue priority: high (granted via VK_KHR_global_priority)`
+  or `medium (default; refused realtime: not permitted, high: not permitted)`. Only the Vulkan
+  result decides; nothing is vendor-specific.
+- **Status.** `hyprctl monitors`: the `sr:` line carries the helper's live policy, read from the
+  kernel by PID (JSON `srHelperSched`). `hypxr-srweave-selftest` reports it and the GPU priority.
+
+**Known limitation: GPU priority on AMD.** amdgpu grants a context priority above normal only to a
+process with `CAP_SYS_NICE` or to the DRM master. The helper has neither (and must not get
+`CAP_SYS_NICE` by `setcap`: secure-exec makes the Vulkan loader ignore `VK_LOADER_DRIVERS_SELECT`,
+which pins it off the NVIDIA dGPU). So on this laptop (RADV) the queue stays medium; the
+compositor's own GL context is high because it is DRM master. A way around it, not built: amdgpu's
+`AMDGPU_SCHED` ioctl lets the DRM master raise another process's contexts, but it needs the DRM fd
+the helper's Vulkan driver opened, which Vulkan does not expose.
+
+**To check on NVIDIA** (the RTX 5090 desktop; not testable on this laptop, where the helper must
+never open the dGPU): whether the proprietary driver offers `VK_KHR_global_priority` or only the
+EXT, which level it grants an unprivileged process (it may accept high, or answer
+`NOT_PERMITTED`), and that the selftest's `GPU queue priority` line reports it. Also whether a
+granted priority changes the weave's send→release-fence time while a game loads the GPU.
