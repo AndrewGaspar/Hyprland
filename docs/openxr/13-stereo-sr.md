@@ -1,6 +1,7 @@
 # `stereo:sr` — glasses-free 3D on a LeiaSR panel (Samsung Odyssey 3D G90XF)
 
-Status: **design (Phase A), standalone helper (Phase B), compositor integration (Phase C, §13).**
+Status: **design (Phase A), standalone helper (Phase B), compositor integration (Phase C, §13),
+self-gates only while weaving + failure notification (`sr-gates`, §5.4, §7, §13.3a).**
 Phase C is built and tested headless; the first live run on the panel is the user's (§13.4). Where
 the design sections below differ from what was built, an "As built" note says so. §14 is the user
 guide. Background research, the Windows stack, the EULA position and the hardware facts are in
@@ -28,13 +29,13 @@ Goals:
 3. The 2D desktop on that monitor is an ordinary full-resolution 4K desktop (scale 1.5 today). When no
    stereo content is visible the lens is off and the output is **byte-identical to a plain monitor**:
    no weave, no extra GPU pass, direct scanout and HW cursor rules as usual.
-   *As built (v1):* no weave and no extra pass, but the `stereo:sbs` self-gates stay on for the
-   whole life of the rule, so the software cursor and the block on direct scanout and tearing hold
-   even in 2D (§5.4, §11 item 5).
+   *As built:* no weave and no extra pass, and since the `sr-gates` work the self-gates are
+   released in 2D too: hardware cursor, direct scanout, tearing and VRR as configured (§5.4).
 4. The compositor process never loads closed code. All Leia libraries live in a separate helper,
    `hypxr-srweave`, that the compositor spawns.
 5. Robust degradation: helper missing, crashed, slow, or the display not valid → plain 2D, lens off,
-   one clear log line, optional notification, respawn with backoff.
+   one clear log line, optional notification, respawn with backoff. *As built:* the notification is
+   always on and rate-limited (§7 as built).
 6. The NVIDIA dGPU is never woken by the SR path (its runtime resume drops the XREAL; see
    memory `stereo-output`, 2026-12-23).
 
@@ -306,19 +307,68 @@ are bypassed or refused while weaving (logged once). Screencopy of the monitor w
 ### 5.4 Cursor, VRR, tearing, direct scanout
 
 - **Cursor.** A HW cursor plane sits above the woven image and is split between the eyes (seen double
-  or broken). The sr output is **software-cursor locked** whenever `stereo:sr` is configured (reuses
+  or broken). The sr output is **software-cursor locked** while it weaves (reuses
   `CMonitor::updateStereoCursorLock`). The cursor is drawn into both panes at zero disparity (the
-  existing stereo cursor rule) and is woven like any 2D pixel. In bypass the lock stays on in v1: a
-  cursor-mode flip on every lens transition is a glitch source for little gain (open question Q5).
+  existing stereo cursor rule) and is woven like any 2D pixel.
 - **VRR** is forced off on the output while the weave path is active (the weaver's prediction and our
-  target time assume a fixed refresh) and restored in bypass. *As built:* forced off for as long as
-  the rule is `stereo:sr` (`ensureVRR`), not only while weaving, because a VRR flip on every lens
-  transition would be a glitch source. Lens hysteresis (§6) keeps those flips
-  rare. **Tearing** is refused while weaving.
+  target time assume a fixed refresh) and restored in bypass.
+- **Tearing** is refused while weaving.
 - **Direct scanout of clients** stays blocked while weaving (`DS_BLOCK_STEREO`) and works as usual in
-  bypass — a fullscreen 2D game on the SR monitor in bypass is a stock monitor. *As built:* blocked
-  for the whole life of the rule (the `SC_STEREO` self-gate of `stereo:sbs`, unchanged). Lifting it
-  in bypass is a follow-up.
+  bypass — a fullscreen 2D game on the SR monitor in bypass is a stock monitor.
+
+*As built (`sr-gates`, replacing Phase C's "for the whole life of the rule").* The four gates (cursor, scanout, tearing,
+VRR) are one **gate set** of three fields (`SrWeave::SGateSet`: `softwareCursor`, `noScanout`, `noVRR`), a pure function of the
+weave state (`SrWeave::gatesFor`, gtested in `tests/output/SrWeaveState.cpp`, `SrWeaveGates.*`).
+`noScanout` sets the existing `SC_STEREO` (no solitary fast path, and so no tearing, which needs a
+solitary candidate) and `DS_BLOCK_STEREO`. `stereo:sbs` is unchanged: its gates are the rule
+(`CMonitor::stereoHoldsSoftwareCursor/stereoBlocksScanout` return `isStereo()` for it), and it never
+touched VRR.
+
+| gate | engaged | released |
+|---|---|---|
+| software cursor, no scanout/solitary/tearing | from the **first frame that wants 3D** (stereo content visible, output on, unlocked) while the helper can weave, i.e. at the start of the 250 ms on delay; while weaving; while the lens request stands | once the lens request is withdrawn (the 2D frame that sends `SET_LENS OFF` was presented) **and** `lens_off_delay_ms` has passed since 3D was last wanted |
+| VRR off | same as above | `max(lens_off_delay_ms, 10 s)` after 3D was last wanted |
+
+Why it is glitch-free:
+- **Rising edge.** The weave decision (`CWeaveController::beginFrame`) now runs at the top of
+  `renderMonitor`, before tearing and the direct-scanout attempt. The gate edge is applied right
+  there, before the frame is begun: the software-cursor lock is taken and `recheckSolitary()` drops
+  the solitary candidate, so the same frame composites, and `attemptDirectScanout` fails on
+  `DS_BLOCK_STEREO` and runs the stock `handleDSleave`. The lens on delay then runs on composited
+  frames with the software cursor, so the first woven frame never follows a scanout frame or a HW
+  cursor. A fullscreen game in direct scanout that becomes stereo content (a tagged game, an mpv
+  that tags itself at runtime) hits exactly this path: its next commit renders a frame, that frame
+  wants 3D, and scanout ends on that frame.
+- **Falling edge.** Weaving stops after the off delay; the next frame is a composited 2D frame
+  (the lens request still stands, so the gates still hold); once it is presented, `SET_LENS OFF` goes
+  out and the gate release is queued from the event loop (never inside the render pass). The
+  release unlocks the cursor (the stock unlock: the HW cursor takes over and the software cursor's
+  last box is damaged) and damages the monitor once, so a fullscreen client can scan out again from
+  its next commit. A non-woven frame looks the same with either cursor, so the moment of the swap is
+  invisible.
+- **No flapping.** Because the release also waits `lens_off_delay_ms` after the last want, a rise
+  that is cancelled inside the on delay (alt-tab, a workspace swipe) and a 10 Hz toggle keep the
+  gates engaged instead of flipping the cursor plane and scanout. A hold that runs out with no frame
+  to notice it (an idle 2D desktop) is released by a timer (`nextGateChangeAtMs`).
+- **What does not count.** A helper that is starting, backing off or cannot weave (mode, rings) does
+  not engage the gates: stereo content on an SR monitor without a working helper is a plain monitor.
+  A helper lost while weaving keeps the gates for the off delay (the immediate respawn usually comes
+  back within it), then releases them. One exception, for consistency: a stereo-declared window is
+  never scanned out directly on an SR monitor, even in 2D, because the composited 2D picture is its
+  left eye (the per-eye crop) and the raw buffer is the side-by-side pair.
+
+**VRR decision.** VRR is not toggled on every 2D↔3D transition. A VRR change on a mode-1 (`vrr = 1`)
+output is a commit of its own, and some drivers and panels hiccup or change brightness on it. So VRR
+goes off at the start of the on delay — the commit lands on a 2D frame, before the first woven frame
+— and comes back only 10 s (`SWeavePolicy::vrrHoldMs`, not an option) after stereo content was last
+wanted. Watching a 3D film with short 2D interludes therefore never flips adaptive sync; leaving 3D
+for good restores the user's VRR setting (`misc:vrr` or the rule's `vrr`) 10 s later. The
+`ensureVRR` call is queued on the event loop, never made from the render path. With `vrr = 0` none of
+this does anything.
+
+`hyprctl monitors` shows the applied set as `srGates` (`none`, `vrr`, `cursor+scanout+vrr`) and the
+`sr:` text line as `gates …`; `solitaryBlockedBy` and `directScanoutBlockedBy` show `STEREO` exactly
+while the cursor/scanout gates hold.
 
 ### 5.5 Timing and prediction
 
@@ -408,7 +458,18 @@ Kill discipline: only the tracked child pid (verified through the pidfd), never 
 
 *As built (Phase C)*, where it differs from the table:
 - **Helper missing.** Logged once, then retried with the same backoff as a crash, so installing it
-  later is picked up. No desktop notification yet (`notify` is not implemented).
+  later is picked up.
+- **Desktop notification.** One toast (the compositor's own notification overlay, the one `hyprctl
+  notify` and the monitor-mode warnings use; not the config-error bar, which would stay up, and keep
+  direct scanout off, until the next reload; like any toast it blocks the solitary path only for its
+  10 s) when the helper cannot be started or keeps failing: on the
+  **second loss in a row** (the immediate respawn did not help), once per run of failures (a helper
+  READY for 60 s ends a run), and at most once every 5 minutes; also once when a protocol mismatch
+  disables `stereo:sr`. A single loss that the respawn fixes never notifies, and clean exits (the
+  helper ending on `SHUTDOWN` because the rule or the output went away) are not losses at all. The
+  text names the monitor and the last reason (`cannot start …: No such file or directory`, `the
+  helper failed: …`, `no WEAVE_DONE for 1000 ms`). The policy is `CWeaveState::takeFailureNotice`
+  (gtested, `SrWeaveNotice.*`); each notice is also logged as `stereo:sr <output>: notification: …`.
 - **Wrong panel / other GPU.** There is no connector check: a sleeping panel reports none (§12
   finding 1). The output is identified by the `stereo:sr` rule plus native mode. Weaving needs the
   output's pixel size to equal `STATUS.panelWidth x panelHeight`, transform 0, not a mirror; otherwise
@@ -452,14 +513,15 @@ applies when the rings are next built (helper restart, or the monitor disabled a
 | `view_scale` | float | 0.0 (0–1) | per-eye view size as a fraction of the panel; 0 = the runtime's recommendation (§2.1) |
 
 Designed, not built yet: `contrast` (`srWeaverSetContrast`), `phase_adjust`
-(`srWeaverSetPhaseCenterAdjust`, 0.5 swaps the eyes), `notify`.
+(`srWeaverSetPhaseCenterAdjust`, 0.5 swaps the eyes), `notify` (the failure notification is built,
+always on and rate-limited; there is no option to turn it off).
 
 A separate **wiki PR** is needed for `stereo = "sr"` and the `stereo_sr` section (AGENTS.md review
 rule). *As built*, `hyprctl monitors` shows these for sr monitors only, as flat fields after the
 `stereo*` fields rather than an `sr` object:
 - JSON: `srHelper` (stopped/starting/ready/backoff/disabled), `srHelperPid`, `srHelperState` (the
   helper's own state), `srWeaving`, `srLensRequested`, `srLens` (what the helper reports),
-  `srTracking`, `srPane`, `srPanel`, `srLosses`;
+  `srTracking`, `srPane`, `srPanel`, `srLosses`, `srGates` (§5.4 as built);
 - text: one `sr:` line with the same information plus the last loss reason.
 
 ## 9. GPU selection — and not waking the NVIDIA dGPU
@@ -540,7 +602,8 @@ Integration (Phase C):
      both composites. This is the game and mpv case.
    - (c) C2: present by direct scanout of the woven buffer.
    - (d) a per-pane render scale in the renderer.
-5. **HW cursor in bypass.** Locked to software in v1 to avoid flips at lens transitions.
+5. **HW cursor in bypass.** Locked to software in v1 to avoid flips at lens transitions. *Resolved
+   by `sr-gates`* (§5.4 as built): the gates follow the weave, with the off delay as hysteresis.
 6. **Multiple SR panels / hotplug of the panel to another connector.** v1: one panel. *As built*, the
    connector is not checked (§7 as built); two `stereo:sr` rules would spawn two helpers, which is
    untested.
@@ -630,7 +693,9 @@ Self-test results (300 frames each, 60 Hz pacing, one frame in flight, simulated
 | the controller: spawn and supervision (posix_spawn, pidfd, socket EOF, stderr into the log), rings, protocol, fences, lens commands, `describe()` for hyprctl | `output/srweave/WeaveController.{hpp,cpp}`, owned by `CMonitor::m_srWeave`, created and destroyed by `CMonitor::updateSrWeave()` on both rule-apply paths and on disconnect |
 | per-frame decision: only a weaving frame draws the second composite; continuous full damage while weaving or while a debounce runs | `render/Renderer.cpp` (`renderMonitor`) |
 | the pack (both panes scaled into the weave input), the present (newest woven output or pane 0), the EGL fence handed to the helper | `render/OpenGL.cpp` (`end()`, the `weavesOffscreen` branch ahead of the SBS pack) |
-| SR sanitization: rotated output → `stereo off` with an error; no stereo scale warning or auto-scale pin; VRR forced off | `output/Monitor.cpp`, `MonitorRuleManager::ensureVRR` |
+| SR sanitization: rotated output → `stereo off` with an error; no stereo scale warning or auto-scale pin | `output/Monitor.cpp` |
+| the self-gates (`sr-gates`, §5.4 as built): software cursor, no direct scanout/solitary/tearing, VRR off — only while weaving or about to, released after the lens is withdrawn; the weave decision before direct scanout | `WeaveState` (`gatesFor`, `SGateSet`), `CWeaveController::updateGates`, `CMonitor::stereoHoldsSoftwareCursor/stereoBlocksScanout/stereoBlocksVRR`, `MonitorRuleManager::ensureVRR`, `renderMonitor` |
+| the failure notification (`sr-gates`, §7 as built) | `CWeaveState::takeFailureNotice`, `CWeaveController::notifyIfDue` |
 | hyprctl fields (§8 as built) | `ipc/s1/Commands.cpp` |
 | helper install path compiled in (`HYPXR_SRWEAVE_INSTALL_PATH`) | root `CMakeLists.txt` |
 | helper: withdraw the lens first thing, `lens preference check` after 2 s, die with the parent | `tools/hypxr-srweave/Helper.cpp`, `main.cpp` |
@@ -655,8 +720,8 @@ One frame on a `stereo:sr` monitor:
 - **Pane size:** the runtime's recommendation, logged, capped at native, with the `view_scale`
   override (§2.1).
 - **Reuse of the stereo:sbs path:** the pane loop, the per-window crop, the cursor lock and the
-  solitary/tearing/DS self-gates are all unchanged. SR only changes where the panes go and when a
-  second one is drawn.
+  solitary/tearing/DS self-gates are reused. SR changes where the panes go, when a second one is
+  drawn, and (since `sr-gates`) when the self-gates hold.
 - **`--allow-lens`:** passed only by the compositor's spawn.
 - **Lens release:** the four layers in §6 "Exit".
 - **clang-tidy:** the real issues in the new code are fixed:
@@ -710,6 +775,41 @@ One frame on a `stereo:sr` monitor:
   lens switching, whether a SIGKILLed helper's lens vote is dropped, tracking, and the cost at
   60/165 Hz. All of it is §13.4.
 
+### 13.3a Test results, `sr-gates` (2026-12-25)
+
+- **gtests, host:** 1963/1963 (11 new):
+  - `SrWeaveGates.*` (7): the pure gate function; plain until the helper can weave; gated from the
+    first want, before the first woven frame; released only after the lens is withdrawn; a
+    cancelled rise holds and is released by the deadline; no flapping under a 10 Hz toggle; a lost
+    helper holds only for the off delay;
+  - `SrWeaveNotice.*` (4): no notice for a first recovered loss; one per run of failures and rate
+    limited over ten minutes of retries; the interval holds across runs; disabled is said once.
+- **hyprtester, in the container** (`HYPXR_CTR_SUFFIX=-srg scripts/xr-container.sh test --full
+  --build --gpu amd <all stereo* cases>`): 16 of 17 pass.
+  - `stereoSrFakeHelperLifecycle`, extended: in 2D `srGates none`, no `STEREO` in
+    `solitaryBlockedBy`/`directScanoutBlockedBy`, `hardwareCursorsInUse true`; weaving: `srGates
+    cursor+scanout+vrr`, both `STEREO`, `hardwareCursorsInUse false`; no toast after one crash, one
+    after two; after the lens is withdrawn `srGates vrr` (cursor and scanout back), then `none`
+    after the 10 s VRR hold.
+  - `stereoSrMissingHelperNotifiesOnce` (new): a helper path that does not exist, four failed
+    starts inside 3 s, `srGates none`, no stereo block on direct scanout, exactly one toast naming
+    `cannot start`.
+  - The one failure, `stereoTaggedWindowSamplesOneHalfPerPane` (`stereoContent` stays `false` with
+    a declared and an undeclared window side by side, step 5), **fails identically on the base**
+    (`origin/hypxrland-0.57.2`, same container, same image) and passed in a later branch run: a
+    flaky `stereo:sbs` case that none of this touches.
+- **Full non-XR suite, in the container:** as on the base, the run does not complete: the harness
+  aborts (a `stoi` in `masterDropAtCursor`; the base aborts the same way one case earlier, in
+  `centerMasterColumnResize`) after 134 passes and 13 order-dependent layout/focus/group failures.
+  The 157 cases after the abort point plus the 13 failures, run as one batch: 165 of 170 pass,
+  including all 17 `stereo*` cases. The 5 failures:
+  - `scroll_DEFAULT_HANDLED_posAndSizeSyncWhileFS`, `windowFocusOnFullscreenConflict`,
+    `windowRuleFocusOnActivate`: the three that fail identically on the base (§13.3);
+  - `windows`: passes when rerun (the known kitty remembered-size flake);
+  - `xdgInteractive` (the client never gets a button serial after a synthetic click): fails alone
+    too, and fails identically on the base in the same image (a separate build volume).
+  Nothing in this change runs for a monitor that is not `stereo:sr`.
+
 ### 13.4 Live test plan (user present, on the panel)
 
 Deploy:
@@ -728,7 +828,7 @@ Deploy:
 
 Check:
 5. `hyprctl monitors` on DP-4 should show `stereo: sr (scanout 3840x2160, …)` and a line
-   `sr: helper ready (pid N, ready), weaving no, lens requested off (panel reports off), pane 1920x1080 of 3840x2160, losses 0`.
+   `sr: helper ready (pid N, ready), weaving no, lens requested off (panel reports off), pane 1920x1080 of 3840x2160, gates none, losses 0`.
    In the log, look for `stereo:sr DP-4: started …` and `helper ready: panel 3840x2160, recommended
    texture 3840x1080 …`, then `weave input 3840x1080 …` and `weave rings imported`. Also look for
    the helper's `lens preference check: the service wants the lens OFF`.
@@ -740,7 +840,34 @@ Check:
    `stereo_sr:view_scale = 1` is the A/B for text sharpness. It applies at the next helper start:
 toggle the rule to `stereo = "off"` and back.
 7. Close or move the content off DP-4: after about 1.5 s you should see 2D and the lens off, with
-   `lens OFF (a 2D frame on screen)` in the log.
+   `lens OFF (a 2D frame on screen)` in the log, then `self-gates cursor+scanout+vrr -> vrr` and,
+   10 s later, `self-gates vrr -> none`.
+
+The self-gates in 2D (`sr-gates`, §5.4 as built; nothing here needs the lens):
+7a. **Hardware cursor in 2D.** With nothing stereo on DP-4, `hyprctl monitors` shows `gates none`
+    and DP-4's `hardwareCursorsInUse` is `true` (`hyprctl -j monitors`). If it is `false`, check
+    `cursor:no_hardware_cursors` first. While 3D is on it must be `false` (`gates
+    cursor+scanout+vrr`), and the cursor must look single and sharp in 3D, not split between the eyes.
+7b. **Direct scanout in 2D.** Run a fullscreen game (with `render:direct_scanout = 2` only
+    content type `game` scans out; `1` takes any fullscreen client) on DP-4 with no stereo rule:
+    `hyprctl -j monitors` should show DP-4's `directScanoutTo` set to the window and
+    `directScanoutBlockedBy` without `STEREO`. `debug:overlay`, or `Left a direct scanout.` in the
+    log, shows the transitions.
+7c. **A fullscreen game that becomes 3D.** The same game with its `stereo sbs`/`hsbs always` rule, or
+    an mpv SBS clip fullscreen: the log shows `self-gates none -> cursor+scanout+vrr` and `Left a
+    direct scanout.` within about a frame of the content appearing, then the 3D switch 250 ms later.
+    **Watch for a flash** at that moment (a black frame, a frame of the raw side-by-side image, a
+    cursor jump). There should be none: the 250 ms before 3D are composited 2D frames.
+7d. **Leaving 3D.** Close the stereo content or tab away to a 2D fullscreen game: 3D holds 1.5 s, the
+    panel goes 2D, and only then does scanout come back and the cursor return to the hardware plane.
+    Again, no flash and no cursor jump. Alt-tab quickly in and out of the stereo window several
+    times: the lens must not toggle, and the log must show no `self-gates` lines during it.
+7e. **VRR** (only if VRR is on for DP-4 in the config): `hyprctl -j monitors` `vrr` goes `false` on
+    entering 3D, stays `false` for 10 s after leaving it, then returns to `true`. Note any visible
+    hiccup at either flip.
+7f. **The failure notification.** Without touching the lens: set `stereo_sr:helper` to a path that
+    does not exist and reload. One notification (`Glasses-free 3D on DP-4: the weave helper keeps
+    failing (cannot start …)`) should appear once, not every retry. Set it back (`""`) and reload.
 
 Lens release on a helper crash (the one thing only the live panel can show):
 8. With 3D on (step 6), read the PID from the `sr:` line of `hyprctl monitors` (or `srHelperPid` in
@@ -765,13 +892,18 @@ Lens release on a helper crash (the one thing only the live panel can show):
       lens goes off;
     - relog: no helper left over (`pgrep -a hypxr-srweave` lists only the new one).
 
-### 13.5 Known limitations (v1)
+### 13.5 Known limitations
 
 - **The second composite is paid on every weaving frame**, even an undamaged one. A weaving monitor
   repaints every vblank: weave results depend on eye position. See §11 item 4 for the levers; the
   first to take is re-weaving the last input.
-- **The `stereo:sbs` self-gates hold for the whole life of the rule:** software cursor, no direct
-  scanout, no tearing, even in 2D. VRR is off for the life of the rule as well.
+- **The self-gates** (software cursor, no direct scanout or tearing, VRR off) hold only while the
+  monitor weaves, from the start of the on delay until the lens is withdrawn and the off delay has
+  passed; VRR comes back 10 s after stereo content was last wanted (§5.4 as built). In 2D the monitor
+  is a plain monitor. Not verified on the panel yet (§13.4 steps 7a–7e). The VRR hold is fixed, not
+  an option.
+- **A stereo-declared window is never scanned out directly** on an SR monitor, even in 2D, because
+  its 2D picture is the left eye.
 - **Screencopy and screen sharing of a weaving SR monitor capture the woven image**, not one eye.
   2D frames capture normally.
 - **Only the native mode, unrotated, can weave.** Any other mode stays 2D with one warning, and a
@@ -779,7 +911,8 @@ Lens release on a helper crash (the one thing only the live panel can show):
 - **Depth tiers never render on an SR monitor.** The lens is for stereo content, and a depth
   desktop would hold it on.
 - **One SR panel:** no connector check, and two `stereo:sr` rules are untested.
-- **No desktop notification on helper failure:** log only. No `contrast`/`phase_adjust` options yet.
+- **Notifications:** one toast per run of helper failures, at most every 5 minutes, with no option to
+  turn it off. No `contrast`/`phase_adjust` options yet.
 - **A SIGKILLed helper relies on the SR service** to drop its lens vote (§13.4 step 10).
 
 ## 14. User guide: glasses-free 3D on the Odyssey 3D
@@ -824,11 +957,20 @@ hl.window_rule({ match = { class = "^(mpv)$" }, stereo = "sbs" })
 | `helper` | "" | path to `hypxr-srweave` if it is not installed or next to the Hyprland binary |
 
 **See what it is doing.** `hyprctl monitors` shows an `sr:` line: helper state and PID, whether it
-is weaving, the lens state, and the per-eye size.
+is weaving, the lens state, the per-eye size, and which gates hold (`gates none` in 2D).
+
+**In 2D it is an ordinary monitor.** Hardware cursor, direct scanout of fullscreen games and video,
+tearing and VRR all work as configured. While 3D is on, and from the moment stereo content appears
+(a quarter second before the panel switches), the monitor uses a software cursor and composites
+every frame; VRR is off from then until 10 seconds after the stereo content is gone, so short 2D
+breaks in a 3D film do not flip it.
+
+**If the helper fails**, the monitor stays 2D and one notification says so (it retries in the
+background; the details are in the Hyprland log and the `sr:` line).
 
 **Known limitations.** See §13.5. In short:
 - 3D costs a second full composite per frame while stereo content is visible;
-- the cursor is always software and direct scanout is off on that monitor;
+- a window tagged as stereo content is never scanned out directly on that monitor;
 - screenshots of the monitor in 3D show the woven image.
 
 The wiki PR documenting `stereo = "sr"` and the `stereo_sr` section is still to be written
