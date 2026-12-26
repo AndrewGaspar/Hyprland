@@ -757,6 +757,21 @@ One frame on a `stereo:sr` monitor:
   added, captured green/green over yellow/yellow while weaving: the right eye, with no stripes. That
   is the finding of §13.6 (the capture was never the woven image). The `pattern` mode also found
   the dead LINEAR retry (§7 as built).
+- **Integration of captures (§13.6) with the same-frame present and re-weave (§13.7), 2026-12-25,
+  branch `sr-integrate`:** the capture copy moved after the GPU wait on the helper's release fence
+  (§13.6 as built). gtests 1963/1963. Real-helper selftest on the AMD node (headless, no lens):
+  7680x2160 input, 299 re-weaves after one fresh frame, `WEAVE_DONE` p50/p95 464/877 µs, release
+  fence 1969/3419 µs, 299/300 in a 4 ms budget; 3840x1080 alternating, 421/544 µs fresh and
+  423/554 µs re-weave, 300/300 in budget; woven classification as in §12. In the container (`-sri`,
+  `--gpu amd`), 17 of the 18 `stereo*` cases pass. `stereoTaggedWindowSamplesOneHalfPerPane` case 5
+  fails, both after the other stereo cases and run first on its own, so it is not order-dependent;
+  it runs no SR code. `stereoSrSameFrameAndReweave` gained a mirror of the weaving monitor (a copy
+  buffer every frame, as a capture needs): 120/120 same-frame, 0 re-weaves. The case used to fail
+  when run first in a fresh compositor: the "started without start-hyprland" toast damaged the
+  monitor every frame, so nothing re-wove; it now dismisses notifications first. The full non-XR
+  suite on a rebuilt 0.57.2 image aborts in the master cases (`masterDropAtCursor`, a `stoi` on a
+  missing `at:`) on the base commit as well (there at `centerMasterColumnResize`); its failures are
+  layout and focus cases that also fail or flip on the base, and none involves an SR monitor.
 - **Not testable headless:** anything the LeiaSR runtime does. That covers the weave image, real
   lens switching, whether a SIGKILLed helper's lens vote is dropped, tracking, and the cost at
   60/165 Hz. All of it is §13.4.
