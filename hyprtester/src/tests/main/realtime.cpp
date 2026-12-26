@@ -1,8 +1,9 @@
 // misc:realtime_scheduling (docs/openxr/14-realtime-scheduling.md): what `hyprctl systeminfo`
 // reports must be what the kernel says, a spawned child must start SCHED_OTHER nice 0 whatever the
-// compositor got, and the option must apply live. In the container there is no rtkit, so the main
-// thread gets nothing and this checks the fallback; on a host with rtkit the same checks cover the
-// realtime path.
+// compositor got, and the option must apply live. The compositor may be realtime only without a
+// finite hard RLIMIT_RTTIME, must leave its own hard limit and its children's alone, and must say
+// why when it is not realtime. In the container RLIMIT_RTPRIO is 0 and there is no rtkit, so this
+// covers the refusal; with RLIMIT_RTPRIO granted the same checks cover the direct path.
 
 #include "tests.hpp"
 #include "../../shared.hpp"
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 struct SProcSched {
@@ -42,6 +44,21 @@ static std::optional<SProcSched> procSched(long tid) {
     if (fields.size() < 39)
         return std::nullopt;
     return SProcSched{.policy = std::stoi(fields[38]), .nice = std::stoi(fields[16])};
+}
+
+// "soft hard" of /proc/<pid>/limits' "Max realtime timeout", or empty
+static std::string rtTimeLimits(long pid) {
+    std::ifstream              f(std::format("/proc/{}/limits", pid));
+    constexpr std::string_view KEY = "Max realtime timeout";
+    for (std::string line; std::getline(f, line);) {
+        if (!line.starts_with(KEY))
+            continue;
+        std::istringstream rest(line.substr(KEY.size()));
+        std::string        soft, hard;
+        rest >> soft >> hard;
+        return std::format("{} {}", soft, hard);
+    }
+    return "";
 }
 
 static std::string policyName(int policy) {
@@ -86,6 +103,21 @@ TEST_CASE(realtimeSchedulingStatus) {
     EXPECT_CONTAINS(MAIN->second, policyName(LIVE->policy));
     EXPECT_CONTAINS(MAIN->second, std::format("nice {}", LIVE->nice));
 
+    // the main thread's tid is the compositor's pid; the tester runs with the limits it was started with
+    const auto LIMITS = rtTimeLimits(MAIN->first);
+    const auto OURS   = rtTimeLimits(getpid());
+    NLog::log("{}RLIMIT_RTTIME: compositor {}, tester {}", Colors::YELLOW, LIMITS, OURS);
+    EXPECT(!LIMITS.empty(), true);
+    EXPECT(LIMITS.substr(LIMITS.find(' ') + 1), OURS.substr(OURS.find(' ') + 1));
+    const bool REALTIME = LIVE->policy == 1 || LIVE->policy == 2;
+    if (REALTIME) {
+        EXPECT(LIMITS.ends_with(" unlimited"), true);
+        EXPECT_CONTAINS(MAIN->second, "realtime direct");
+    } else {
+        EXPECT_CONTAINS(MAIN->second, "refused for safety");
+        EXPECT_CONTAINS(info, "To allow realtime safely");
+    }
+
     // an exec'd child starts ordinary: SCHED_RESET_ON_FORK on a promoted main thread, nothing to
     // inherit on an unpromoted one
     OK(getFromSocket("/dispatch hl.dsp.exec_cmd('sleep 7')"));
@@ -106,6 +138,7 @@ TEST_CASE(realtimeSchedulingStatus) {
             EXPECT(C->policy, 0);
             EXPECT(C->nice, 0);
         }
+        EXPECT(rtTimeLimits(child), OURS);
         Tests::execAndGet(std::format("kill {}", child));
     }
 
