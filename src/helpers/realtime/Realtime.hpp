@@ -22,6 +22,7 @@
 #include <hyprutils/os/FileDescriptor.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -115,15 +116,19 @@ namespace Realtime {
         int service();
 
         // the calling thread's slot, if announced
-        std::optional<int>         slotOfCurrentThread() const;
+        std::optional<int> slotOfCurrentThread() const;
+        // true on the thread that calls service() (and addCurrentThread)
+        bool                       onServiceThread() const;
         std::vector<SThreadStatus> status() const;
         // multi-line, each line starting with INDENT
         std::string describe(std::string_view indent) const;
         uint64_t    sigxcpuCount() const;
 
-        // CScopedNormalPolicy's halves (calling thread only)
+        // CScopedNormalPolicy's halves (calling thread only). The end always records the section's
+        // cost (describe() shows the last and the longest); it re-promotes only after a begin that
+        // demoted.
         bool beginNormalSection(int slot);
-        void endNormalSection(int slot, std::string_view what, double cpuMs, double wallMs);
+        void endNormalSection(int slot, bool demoted, std::string_view what, double cpuMs, double wallMs);
 
       private:
         struct SRtkitProps {
@@ -140,7 +145,8 @@ namespace Realtime {
             CRepromoteBackoff                                   backoff;
             std::optional<CRepromoteBackoff::Clock::time_point> retryAt;
             std::string                                         lastError;
-            bool                                                reported = false; // the "obtained" line was logged
+            std::string                                         reported;              // the last "obtained" line, to log only changes
+            bool                                                afterDemotion = false; // the pending retry follows a demotion (else a SCHED_OTHER section)
         };
 
         void                                 log(eLogLevel level, std::string_view text) const;
@@ -159,14 +165,26 @@ namespace Realtime {
         bool                                 m_safetyNetRtkit = false;
         uint64_t                             m_sigxcpuSeen    = 0;
         CRepromoteBackoff::Clock::time_point m_lastWatch;
-        Hyprutils::OS::CFileDescriptor       m_eventFd;
+        std::atomic<pid_t>                   m_serviceTid{0}; // the servicing thread: the only one CScopedNormalPolicy acts on
+
+        struct SSection {
+            std::string what;
+            double      cpuMs  = 0;
+            double      wallMs = 0;
+        };
+        std::optional<SSection>        m_lastSection;
+        std::optional<SSection>        m_longestSection;
+        Hyprutils::OS::CFileDescriptor m_eventFd;
     };
 
     Hyprutils::Memory::CUniquePointer<CScheduler>& scheduler();
 
     // Runs a known long CPU burst on the calling thread (config reload, plugin loads) at SCHED_OTHER
     // — nice level kept — instead of spending the RLIMIT_RTTIME budget, and re-promotes it after.
-    // Logs the section's CPU and wall time. A no-op on threads that are not realtime.
+    // Logs and records the section's CPU and wall time (hyprctl systeminfo shows the last and the
+    // longest); demotes only a realtime thread. The re-promotion is deferred to the next service()
+    // (the end of the loop iteration), so a burst of sections costs one rtkit round trip. Acts only
+    // on the servicing thread (never the OpenXR frame thread); a no-op elsewhere.
     class CScopedNormalPolicy {
       public:
         explicit CScopedNormalPolicy(std::string_view what);
