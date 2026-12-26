@@ -9,6 +9,7 @@
 #include "../../helpers/time/Time.hpp"
 #include "../../managers/eventLoop/EventLoopManager.hpp"
 #include "../../managers/eventLoop/EventLoopTimer.hpp"
+#include "../../notification/NotificationOverlay.hpp"
 #include "../../render/Renderer.hpp"
 #include "../../render/Texture.hpp"
 
@@ -221,6 +222,7 @@ void CWeaveController::spawn() {
         m_reportedSpawn = true;
         m_state.onSpawned(NOW);
         m_state.onLost(NOW);
+        notifyIfDue(PATH.empty() ? "hypxr-srweave is not installed (build it with the LeiaSR SDK, or set stereo_sr:helper)" : "no DRM render node for the weave helper");
         armSpawnTimer();
         return;
     }
@@ -230,6 +232,7 @@ void CWeaveController::spawn() {
         LOG(Log::ERR, "{}: socketpair failed: {}", tag(), std::strerror(errno));
         m_state.onSpawned(NOW);
         m_state.onLost(NOW);
+        notifyIfDue("cannot create its socket");
         armSpawnTimer();
         return;
     }
@@ -274,6 +277,7 @@ void CWeaveController::spawn() {
     if (RC != 0) {
         LOG(Log::ERR, "{}: cannot start {}: {}", tag(), PATH, std::strerror(RC));
         m_state.onLost(NOW);
+        notifyIfDue(std::format("cannot start {}: {}", PATH, std::strerror(RC)));
         armSpawnTimer();
         return;
     }
@@ -323,6 +327,7 @@ void CWeaveController::lost(const std::string& reason) {
     teardownProcess();
     m_status = {};
 
+    notifyIfDue(reason);
     armSpawnTimer();
     queueGateUpdate();
     if (const auto MON = m_monitor.lock())
@@ -420,6 +425,7 @@ void CWeaveController::onStatus(const SStatus& st) {
             LOG(Log::ERR, "{}: the helper speaks another protocol version ({}) — stereo:sr disabled until restart", tag(), st.message);
             lost("protocol version mismatch");
             m_state.disable();
+            notifyIfDue("it speaks another protocol version; stereo:sr is off until Hyprland restarts");
             return;
         }
         lost(std::format("the helper failed: {}", st.message));
@@ -791,6 +797,19 @@ void CWeaveController::queueGateUpdate() {
         if (const auto M = ref.lock(); M && M->m_srWeave)
             M->m_srWeave->updateGates();
     });
+}
+
+void CWeaveController::notifyIfDue(const std::string& reason) {
+    if (!m_state.takeFailureNotice(nowMs()))
+        return;
+
+    const auto MON  = m_monitor.lock();
+    const auto NAME = MON ? MON->m_name : std::string{"?"};
+    const auto TEXT = m_state.phase() == HELPER_DISABLED ?
+        std::format("Glasses-free 3D on {}: the weave helper failed ({}). The monitor stays 2D.", NAME, reason) :
+        std::format("Glasses-free 3D on {}: the weave helper keeps failing ({}). The monitor stays 2D while it retries; see the Hyprland log.", NAME, reason);
+    LOG(Log::WARN, "{}: notification: {}", tag(), TEXT);
+    Notification::overlay()->addNotification(TEXT, CHyprColor{}, 10000, ICON_WARNING);
 }
 
 bool CWeaveController::wantsContinuousFrames() const {

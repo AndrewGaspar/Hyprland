@@ -1820,7 +1820,7 @@ TEST_CASE(stereoTagDispatch) {
 // runtime, no GPU work (its "woven" output is whatever the buffer held, so nothing here looks at
 // pixels). What it pins: the rule spawns exactly one helper; the output keeps mono geometry; stereo
 // content switches weaving and the lens request on; a helper that dies takes the output back to 2D
-// and is respawned at once, a second loss in a row backs off;
+// and is respawned at once, a second loss in a row backs off (and is the one desktop notification);
 // content leaving switches the lens off only after the off delay; removing the output ends the
 // helper. And the self-gates (§5.4): in 2D the output is a plain monitor (no stereo block on the
 // solitary path or direct scanout, no software-cursor lock); from the first frame that wants 3D
@@ -1891,6 +1891,9 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     };
     EXPECT(plainMonitor(), true);
 
+    const auto LOGSTART  = readHyprlandLog().size();
+    const auto srNotices = [&]() { return Tests::countOccurrences(readHyprlandLog().substr(LOGSTART), std::format("stereo:sr {}: notification:", SR_MON)); };
+
     OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
     OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
     const int     WINDOWS_BEFORE = Tests::windowCount();
@@ -1917,6 +1920,8 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     EXPECT(monitorField(SR_MON, "srLosses"), std::string("1"));
     ASSERT(srWait("srWeaving", "true"), true);
     ASSERT(srWait("srLensRequested", "true"), true);
+    // a first loss that the respawn fixed is not worth a notification
+    EXPECT(srNotices(), 0);
 
     // a second loss in a row: back off (1 s), showing 2D meanwhile
     ASSERT(killFake(pid2), true);
@@ -1927,6 +1932,8 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     const auto PID3 = monitorField(SR_MON, "srHelperPid");
     ASSERT(fakeAlive(PID3), true);
     ASSERT(srWait("srWeaving", "true"), true);
+    // two in a row: one notification, and only one
+    EXPECT(srNotices(), 1);
 
     // content gone: still 3D for the off delay, then 2D and the lens off
     Tests::killAllWindows();
@@ -1944,6 +1951,7 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     EXPECT(monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO"), false);
     ASSERT(srWait("srGates", "none", 12), true);
     EXPECT(plainMonitor(), true);
+    EXPECT(srNotices(), 1);
 
     // the output goes: so does its helper
     getFromSocket(std::format("/output remove {}", SR_MON));
@@ -1954,4 +1962,43 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     EXPECT(exited, true);
+}
+
+// stereoSrMissingHelperNotifiesOnce — a `stereo:sr` rule whose helper cannot be started: the
+// output is a plain 2D monitor, the controller keeps retrying with backoff, and the user gets ONE
+// desktop notification for it, not one per retry (docs/openxr/13-stereo-sr.md §7 as built).
+TEST_CASE(stereoSrMissingHelperNotifiesOnce) {
+    constexpr const char* SR_MON  = "HYPRTEST-SR-MISSING";
+    const std::string     MISSING = binaryDir + "/../tools/hypxr-srweave/does-not-exist";
+
+    getFromSocket(std::format("/output remove {}", SR_MON));
+    OK(getFromSocket(std::format("/eval hl.config({{ stereo_sr = {{ helper = '{}' }} }})", MISSING)));
+    OK(declareMonitor(SR_MON, CONTROL_MODE, "sr"));
+
+    const auto  LOGSTART = readHyprlandLog().size();
+    CScopeGuard guard    = {[&]() {
+        Tests::killAllWindows();
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        getFromSocket("/eval hl.config({ stereo_sr = { helper = '' } })");
+    }};
+    OK(getFromSocket(std::format("/output create headless {}", SR_MON)));
+    ASSERT(waitForMonitorPresent(SR_MON, true), true);
+
+    // losses 1 (respawned at once), 2 (+1 s), 3 (+2 s), 4: enough retries to spam, were it to
+    const auto losses = [&]() {
+        try {
+            return std::stoi(monitorField(SR_MON, "srLosses"));
+        } catch (...) { return -1; }
+    };
+    for (int i = 0; i < 60 && losses() < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT(losses() >= 4, true);
+    EXPECT(monitorField(SR_MON, "srHelper"), std::string("backoff"));
+    EXPECT(monitorField(SR_MON, "srGates"), std::string("none"));
+    EXPECT(monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO"), false);
+
+    const auto LOG = readHyprlandLog().substr(LOGSTART);
+    EXPECT(Tests::countOccurrences(LOG, std::format("stereo:sr {}: notification:", SR_MON)), 1);
+    EXPECT(LOG.contains("cannot start"), true);
 }

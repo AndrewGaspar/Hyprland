@@ -61,9 +61,12 @@ void CWeaveState::onLost(int64_t nowMs) {
     if (m_phase == HELPER_DISABLED)
         return;
 
-    // a helper that ran cleanly for a while starts the count over
-    if (m_phase == HELPER_READY && nowMs - m_readySince >= m_policy.stableResetMs)
-        m_losses = 0;
+    // a helper that ran cleanly for a while starts the count over, and a new run of failures
+    // earns a new notice
+    if (m_phase == HELPER_READY && nowMs - m_readySince >= m_policy.stableResetMs) {
+        m_losses      = 0;
+        m_noticeArmed = true;
+    }
     ++m_losses;
 
     m_phase       = HELPER_BACKOFF;
@@ -212,6 +215,21 @@ std::optional<int64_t> CWeaveState::nextGateChangeAtMs(int64_t nowMs) const {
             return AT;
     }
     return std::nullopt;
+}
+
+bool CWeaveState::takeFailureNotice(int64_t nowMs) {
+    // disabled is final until a restart: said once, whatever was said before
+    if (m_phase == HELPER_DISABLED) {
+        if (m_disabledNoticed)
+            return false;
+        m_disabledNoticed = true;
+    } else if (!m_noticeArmed || m_losses < m_policy.notifyAfterLosses || (m_haveNoticed && nowMs - m_lastNoticeAt < m_policy.notifyIntervalMs))
+        return false;
+
+    m_noticeArmed  = false;
+    m_haveNoticed  = true;
+    m_lastNoticeAt = nowMs;
+    return true;
 }
 
 void CWeaveState::onWeaveSent(int64_t nowMs) {
