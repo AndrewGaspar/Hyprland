@@ -192,7 +192,10 @@ negotiated once: `HELLO.protoMin..protoMax` is the range of revisions the client
 `STATUS.protocol` is the one the helper picked (the highest both speak, `negotiateRevision`), and
 a range with nothing in common is the mismatch. Revision 1 is the Phase C protocol; revision 2 adds
 `WEAVE_INPUT_UNCHANGED`. A revision-2 compositor works with a revision-1 helper (it just never sets
-the flag), so a helper binary that was not rebuilt keeps working. Within a major version a payload may grow at the end: decoders read
+the flag), so a helper binary that was not rebuilt keeps working. Revision 3 adds `SET_ACT` and
+`ACT_STATE` (§5.8). They are new message types rather than longer old ones, because a longer
+`STATUS` or `SET_PARAMS` would make the other side's shorter one "truncated". Neither side sends them
+below revision 3, so old and new binaries work together both ways: only the overrides are missing. Within a major version a payload may grow at the end: decoders read
 the fields they know and ignore trailing bytes; a payload *shorter* than the fields the decoder knows
 is an error. Unknown message types are skipped (their fds closed). Every fd a message carries is
 declared by a flag or a count in that message; an fd count that does not match is a protocol error
@@ -213,6 +216,8 @@ Messages (C = compositor/client, H = helper):
 | 9 `SET_LENS` | C→H | want u16 (`OFF`, `ON`) | 0 |
 | 10 `SET_PARAMS` | C→H | mask u32, contrast f32, actMode u32, phaseAdjust f32, simulated viewer: enabled u16 + left/right xyz f32 | 0 |
 | 11 `SHUTDOWN` | C→H | — | 0 |
+| 12 `SET_ACT` (rev 3) | C→H | mask u32 (`MODE`, `STATIC`, `DYNAMIC`), mode u32 (`SrACTMode`), static f32, dynamic f32. The whole set: a clear bit means the runtime's own value | 0 |
+| 13 `ACT_STATE` (rev 3) | H→C | known u32, refused u32 (same bits), in effect: mode u32, static f32, dynamic f32; the runtime's own: mode u32, static f32, dynamic f32. Sent once `READY` and when a value changes | 0 |
 
 Session: `HELLO` → `STATUS` (repeated whenever state, lens or tracking changes) → one `FORMATS` per
 supported (role, fourcc) once `READY` → `IMPORT_BUFFER`/`IMPORT_RESULT` for the rings → steady-state
@@ -585,6 +590,100 @@ If no value helps, the horizon is not the cause of the shimmer.
 finished weave as the helper reports it (`srWeaverGetLatency` after the weave). **The result on the
 panel is pending:** nobody has tuned this by eye yet, so the default stays 0.
 
+### 5.8 Anti-crosstalk (`stereo_sr:act_mode`, `act_static`, `act_dynamic`)
+
+**What it does.** Some of each eye's image leaks to the other eye and shows as a faint ghost, most
+visible at hard edges with a large disparity. The weaver's anti-crosstalk filter (ACT) subtracts an
+estimate of that leak. Three options override the runtime's settings; each defaults to "leave the
+runtime's own value alone", and then nothing is ever set.
+
+| option | default | range | meaning |
+| --- | --- | --- | --- |
+| `act_mode` | `"default"` | `"default"`, `"off"`, `"static"`, `"dynamic"` | `static`: the same correction everywhere; `dynamic`: also follows the tracked eyes |
+| `act_static` | −1 | 0–0.5, negative = the runtime's own | the part of the leak that does not depend on the viewer; used in `static` and `dynamic` |
+| `act_dynamic` | −1 | 0–0.5, negative = the runtime's own | the part that grows with viewing angle and distance, added to `act_static`; used in `dynamic` only |
+
+The coefficients are fractions: 0.025 cancels 2.5%. The maximum, 0.5, is where each eye would get as
+much of the other image as of its own, so there is nothing left to correct; useful values are far
+below it. A coefficient does nothing while the mode in effect does not use it.
+
+**What the SDK says** (`/opt/leiasr/include/sr/sr_weaver.h`, 1.39.2):
+- "A configuration reload overrides whatever was set here. [...] an application that does customise
+  it is expected to call this every frame." So the helper sets an overridden coefficient again before
+  every weave (`CActControl::apply`). The mode has no such note; it is read before every weave and set
+  only when it differs.
+- The setters may return `SR_ERROR_FEATURE_NOT_SUPPORTED` "if the runtime's weaver does not expose the
+  anti-crosstalk settings". A refusal is logged once, shown as `refused: ...`, and not tried again
+  until the value changes. Weaving goes on.
+- There is no setter for "the configured value". The helper reads each value right before it first
+  overrides it, and sets that back when the option returns to its default. If the runtime reloads its
+  configuration while an override is on, the value put back is the older one; restarting the helper
+  (disable and enable the monitor) picks up the new one.
+
+**Why `contrast` is not an option.** `srWeaverSetContrast` "adjusts the sharpness of the view
+separation [...] 1.0 produces maximum view separation; 0.0 produces a flat (blended) image". By that
+description, lowering it mixes the two views, which adds crosstalk. The header does not offer it as
+headroom for the filter's clipping at black and white, so it is not exposed as a remedy for that.
+
+**Live.** The options are read before every weave and sent ahead of it on the same socket, so a change
+is in the next weave, without a helper restart, and a still picture shows it too (it is re-woven all
+the time). While nothing on the monitor is in 3D there are no weaves, and a change waits for the next
+one.
+
+**Tuning by eye.** A third-party player's author reports that on their unit the ghost went away only
+at 3 to 5 times the shipped correction (oku3d.com/testing; one unit). So try well above the default.
+
+1. Use a mode that carries full RGB. 3840x2160 at 120 Hz through a DP 1.4-fed HDMI adapter was seen to
+   add strong ghosting of its own, probably because it falls back to 4:2:0 chroma, which smears the
+   weave's subpixels. No coefficient fixes that, and one tuned there is wrong elsewhere. Use 60 Hz
+   on such a link.
+2. Show a **3D still with hard edges and a large disparity**, bright on dark as well as dark on
+   bright, full screen. Sit at the normal distance, in the middle, and keep the head **still**.
+3. Read the runtime's own values from `hyprctl monitors`:
+   `sr anti-crosstalk: mode dynamic (requested default, runtime's own dynamic), static 0.0250 (...)`.
+   If the mode in effect is `off`, set `act_mode = "dynamic"` first.
+4. Raise `act_static` in steps of the runtime's own value (2x, 3x, 4x, 5x), looking at the same edge:
+
+   ```sh
+   hyprctl eval 'hl.config({ stereo_sr = { act_static = 0.05 } })'
+   hyprctl eval 'hl.config({ stereo_sr = { act_static = 0.075 } })'
+   hyprctl eval 'hl.config({ stereo_sr = { act_static = 0.1 } })'
+   hyprctl eval 'hl.config({ stereo_sr = { act_static = 0.125 } })'
+   ```
+
+   Stop where the ghost vanishes. Too much gives a **dark or inverted ghost** in its place, or crushed
+   blacks and washed-out highlights: the filter cannot subtract below black. A ghost over pure black
+   can stay for the same reason, so judge on mid-grey as well. Then refine in steps of 0.005.
+5. Move to the side and further back. If the ghost returns there, raise `act_dynamic` the same way:
+
+   ```sh
+   hyprctl eval 'hl.config({ stereo_sr = { act_mode = "dynamic", act_dynamic = 0.03 } })'
+   ```
+
+6. To compare, turn the filter off, and go back to the runtime's own values:
+
+   ```sh
+   hyprctl eval 'hl.config({ stereo_sr = { act_mode = "off" } })'
+   hyprctl eval 'hl.config({ stereo_sr = { act_mode = "default", act_static = -1, act_dynamic = -1 } })'
+   ```
+
+7. A value set this way lasts until the next config reload. To keep it:
+
+   ```lua
+   if hl.features and hl.features.stereo_sr_act then
+       hl.config({ stereo_sr = { act_static = 0.1 } })
+   end
+   ```
+
+If `off` and a high coefficient look the same, the runtime is not applying the values: report that
+together with the `sr anti-crosstalk:` line.
+
+**Status.** For each value `hyprctl monitors` shows what is in effect (from the runtime's getters),
+what is requested, and the runtime's own. The line ends in `ok`, `unknown` (nothing reported yet),
+`refused: ...`, or `helper too old` (a helper from before revision 3: rebuild it). **The result on the
+panel is pending:** nobody has tuned this by eye yet, and the calls into Leia's runtime have only been
+compiled, not run.
+
 ## 6. Lens policy
 
 The lens is the only part of this feature the user physically notices switching, so it has a policy
@@ -702,9 +801,9 @@ hl.monitor({ output = "desc:Samsung Electric Company Odyssey G90XF", mode = "384
 New options, section `stereo_sr` (`MS<…>("stereo_sr:…")` in `ConfigValues.cpp`, read on the main
 thread into atomics — no string reads on a hot path):
 
-*As built*: ten options. The delays, `capture` (§13.6), `present_wait_us` and `reweave`
-(§13.7), `vrr_in_3d` and `vrr_min_hz` (§5.6) and `predict_offset_us` (§5.7) are read every frame and
-apply live. `view_scale` applies when the rings are next built
+*As built*: thirteen options. The delays, `capture` (§13.6), `present_wait_us` and `reweave`
+(§13.7), `vrr_in_3d` and `vrr_min_hz` (§5.6), `predict_offset_us` (§5.7) and `act_*` (§5.8) are read
+every frame and apply live. `view_scale` applies when the rings are next built
 (helper restart, or the monitor disabled and re-enabled), and `helper` at the next spawn.
 
 | option | type | default | meaning |
@@ -719,8 +818,11 @@ apply live. `view_scale` applies when the rings are next built
 | `vrr_in_3d` | bool | true | with VRR enabled for the monitor, keep it on in 3D and pace the weave by content plus `vrr_min_hz`; false = VRR off in 3D and for 10 s after (§5.6) |
 | `vrr_min_hz` | int | 60 (1–1000) | with VRR on in 3D, re-weave when no frame came for 1/this seconds; capped at the mode's refresh (§5.6) |
 | `predict_offset_us` | int | 0 (−50000–100000) | added to the instant the weave predicts the eyes for, which is otherwise the start of scanout (§5.7) |
+| `act_mode` | `default` \| `off` \| `static` \| `dynamic` | `default` | the weaver's anti-crosstalk mode; `default` = the runtime's own (§5.8) |
+| `act_static` | float | −1 (−1–0.5) | the viewer-independent anti-crosstalk coefficient, a fraction; negative = the runtime's own (§5.8) |
+| `act_dynamic` | float | −1 (−1–0.5) | the viewer-dependent anti-crosstalk coefficient, a fraction; negative = the runtime's own (§5.8) |
 
-Designed, not built yet: `contrast` (`srWeaverSetContrast`), `phase_adjust`
+Designed, not built yet: `contrast` (`srWeaverSetContrast`; §5.8 says why not), `phase_adjust`
 (`srWeaverSetPhaseCenterAdjust`, 0.5 swaps the eyes), `notify` (the failure notification is built,
 always on and rate-limited; there is no option to turn it off).
 
@@ -733,9 +835,12 @@ rule). *As built*, `hyprctl monitors` shows these for sr monitors only, as flat 
   `srProtocol` (the negotiated revision), `srFramesWoven`, `srSameFrame`, `srReweaves` (counters
   since the monitor came up), `srLateStreak` and `srRttUs` (the latest `WEAVE` → `WEAVE_DONE`); since
   §15 `srHelperSched` (the helper's live scheduling); since §5.6 `srPacing`, `srVrrMinHz` and
-  `srVrrLatencyUs`; since §5.7 `srPredictOffsetUs` and `srHorizonUs`;
+  `srVrrLatencyUs`; since §5.7 `srPredictOffsetUs` and `srHorizonUs`; since §5.8 `srActStatus` and,
+  for each of `srActMode`, `srActStatic` and `srActDynamic`, the value in effect, `...Requested` and
+  `...Own` (`null` or `unknown` where there is none);
 - text: one `sr:` line with the same information plus the last loss reason, an `sr frames:` line
-  with the counters, and an `sr prediction:` line with the horizon and the offset.
+  with the counters, and an `sr prediction:` line with the horizon and the offset, and an `sr anti-crosstalk:`
+  line (§5.8).
 
 ## 9. GPU selection — and not waking the NVIDIA dGPU
 
@@ -1136,6 +1241,29 @@ One frame on a `stereo:sr` monitor:
   monitors` forms show the new offset. 200000 is refused with the maximum in the message.
 - **Not testable here:** what the offset looks like on the panel (§5.7).
 
+### 13.3d Test results, `sr-act` (2026-12-26)
+
+- **gtests, host:** 2011/2011 (11 new): `SrWeaveAct.*` (8: clamping, the negative and non-finite
+  cases, set again on every weave, restore, a runtime that refuses, the `hyprctl` text),
+  `SrWeaveProtocol.ActMessagesRoundTrip` and `OlderMessagesKeepTheirRevision2Layout`, and
+  `ConfigLuaFeatures.stereoSrActIsAdvertised`.
+- **hyprtester, in the container** (`HYPXR_CTR_SUFFIX=-sract`, AMD): the 20 `stereo*` cases, 19 pass.
+  `stereoTagDispatch` failed once (a `hyprctl` read of the active window came back empty) and passed
+  three times out of three on its own. The new `stereoSrAntiCrosstalk` passed all four runs. Its fake
+  helper runs the same `CActControl` as the real one, over a pretend runtime that drops the
+  coefficients every 30 weaves.
+- **Old and new binaries together**, in a nested compositor with a stereo window, both built from
+  source at 6f1119492 and at this change:
+
+  | compositor | helper | revision | result |
+  | --- | --- | --- | --- |
+  | new | old | 2 | weaves at 60 Hz, no loss, same PID throughout; `helper too old` |
+  | old | new | 2 | weaves at 60 Hz, no loss, same PID throughout; the options do not exist |
+
+- §5.8's commands were run with `hyprctl eval` against the nested compositor: all `ok`, each value
+  shown in effect, and the last one back at the runtime's own values.
+- **Not testable here:** the calls into Leia's runtime (compiled only) and what they look like.
+
 ### 13.4 Live test plan (user present, on the panel)
 
 Deploy:
@@ -1224,6 +1352,8 @@ Same-frame present and re-weave (§13.7):
   refresh, not two; the helper log's `horizon` should show about 16 ms at 60 Hz.
 - If the 3D shimmers while the head moves over a still picture, tune `stereo_sr:predict_offset_us`
   as in §5.7 and report the value that looks best and the refresh rate.
+- If a still 3D picture shows faint ghosts of the other eye's image with the head still, tune the
+  anti-crosstalk as in §5.8 and report the values, the runtime's own ones and the video mode.
 - Watch for anything stale or torn under head motion with the desktop still (a re-weave shows the
   last composite for the new eye position; nothing else should move).
 - At 165 Hz over DP, if the helper misses the 4 ms budget, `late in a row` appears on the
@@ -1563,7 +1693,8 @@ end
 The `stereo_sr` key covers both the monitor field and the `stereo_sr` options below, except the
 ones that came later and have a key of their own: `capture` (`hl.features.stereo_sr_capture`),
 `present_wait_us` with `reweave` (`hl.features.stereo_sr_present`), and `vrr_in_3d` with
-`vrr_min_hz` (`hl.features.stereo_sr_vrr`), and `predict_offset_us` (`hl.features.stereo_sr_predict`).
+`vrr_min_hz` (`hl.features.stereo_sr_vrr`), and `predict_offset_us` (`hl.features.stereo_sr_predict`),
+and `act_mode` with `act_static` and `act_dynamic` (`hl.features.stereo_sr_act`).
 
 **Tag windows.** Use exactly the tags `stereo:sbs` uses:
 - a window rule `stereo = "sbs"` (full-width side by side) or `stereo = "hsbs"` (half-width), with
@@ -1588,6 +1719,9 @@ hl.window_rule({ match = { class = "^(mpv)$" }, stereo = "sbs" })
 | `vrr_in_3d` | true | if VRR is on for the monitor (`misc:vrr` or the rule's `vrr`), keep it on in 3D: new frames show as soon as they are ready. `false` turns VRR off while 3D is on (and for 10 s after); use it if the monitor misbehaves with VRR and 3D together |
 | `vrr_min_hz` | 60 | with VRR on in 3D, how often at least the 3D image is updated for your eye position when nothing on screen changes (at most the monitor's refresh rate) |
 | `predict_offset_us` | 0 | predict your eye position this many microseconds further ahead. Raise it if the 3D shimmers while you move your head, lower it if it overshoots; §5.7 has a tuning procedure |
+| `act_mode` | `"default"` | ghost reduction: `"off"`, `"static"`, `"dynamic"` (follows your eyes), or Leia's own setting |
+| `act_static` | -1 | how much of the other eye's image to cancel, as a fraction (0.05 = 5%); -1 = Leia's own. Raise it if you see ghosts with your head still, lower it if they turn dark; §5.8 has a tuning procedure |
+| `act_dynamic` | -1 | how much more to cancel as you move to the side or back; -1 = Leia's own |
 | `helper` | "" | path to `hypxr-srweave` if it is not installed or next to the Hyprland binary |
 
 **See what it is doing.** `hyprctl monitors` shows an `sr:` line: helper state and PID, whether it
@@ -1613,7 +1747,7 @@ background; the details are in the Hyprland log and the `sr:` line).
   `capture = "sbs"`, both eyes side by side).
 
 The wiki PR documenting `stereo = "sr"` and the `stereo_sr` section (now including `capture`,
-`present_wait_us`, `reweave`, `vrr_in_3d`, `vrr_min_hz` and `predict_offset_us`) is still to be written (AGENTS.md
+`present_wait_us`, `reweave`, `vrr_in_3d`, `vrr_min_hz`, `predict_offset_us` and `act_*`) is still to be written (AGENTS.md
 config rule). It goes with the
 existing `stereo:sbs` wiki PR.
 
