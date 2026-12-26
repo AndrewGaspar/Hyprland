@@ -419,7 +419,8 @@ the weaver's prediction horizon:
 - otherwise (the 1.39.2 headers document both as Windows-only "today") it calls
   `srWeaverSetLatency(target − now)` immediately before `srWeaverWeave`, which pins the horizon per
   frame (the adaptive horizon is off, which is what we want: we know better than its frame-interval
-  estimate).
+  estimate). What we know better is the start of scanout; the adaptive horizon also covers the time
+  the frame is lit, which ours leaves to `stereo_sr:predict_offset_us` (§5.7).
 
 *As built (`sr-vrr`):* under VRR there is no vblank grid to predict from; §5.6 says how the target
 is computed then. The helper side is unchanged and already per weave: `setTarget` runs
@@ -509,6 +510,80 @@ is on (unknown until tested on the panel, §13.4). Monitors with VRR off never s
 Status: `hyprctl monitors` adds `srPacing` (`vblank` or `vrr`), `srVrrMinHz` (the clamped rate) and
 `srVrrLatencyUs`; the `sr frames:` text line ends with `pacing vblank` or `pacing vrr (re-weave at
 60 Hz or more, commit to scanout N us)`.
+
+### 5.7 The prediction offset (`stereo_sr:predict_offset_us`)
+
+**What it does.** The compositor aims each weave at the instant its scanout **starts**
+(`CWeaveController::scanoutNs`: the next vblank at a fixed refresh, one refresh later when a frame
+shows the previous weave, §5.6's estimate under VRR). `predict_offset_us` (signed µs, default 0,
+−50000 to 100000) is added to that instant, in all of those cases, to give `targetPresentNs`
+(`SrWeave::predictTargetNs`). The result is never earlier than now: a large negative offset is a
+zero horizon. It is read per weave, so a change applies to the next one without restarting the
+helper. It moves the prediction only. Pacing, the re-weave timer and `srVrrLatencyUs` do not use it.
+
+**What the SDK says** (`/opt/leiasr/include/sr/sr_weaver.h`, 1.39.2):
+- *Measured to.* `srWeaverSetLatency`: "how far into the future to predict the viewer's eye positions
+  so that the interlaced image is correct at photon-emission time rather than at the time of the API
+  call". The adaptive horizon (`srWeaverSetLatencyInFrames`) is the frame interval times the pipeline
+  depth plus one refresh, which "accounts for half a frame of ready-to-presented delay plus half a
+  frame for the average viewer position while the frame is lit". So the end point is the middle of
+  the time the frame is lit, not the start of its scanout.
+- *Measured from.* The API call; more exactly "a duration measured from an unspecified 'now'",
+  because "the SDK samples its clock further down the weave". It is not the tracker sample's time.
+- *Not consistent.* `srWeaverSetTargetTime` (not available on Linux) is described as the time the
+  frame "reaches the panel", built from a "weave-to-scanout residual", which reads as scanout start.
+  It also says that without a target time the two predictors (the lens one, and the one behind
+  `srWeaverGetPredictedEyePositions`) differ "by a fixed 8.33 ms". It does not say which one is
+  later. If the lens predictor already adds those 8.33 ms, the right offset is that much smaller
+  than below.
+
+**What theory predicts.** The offset from scanout start to the light the viewer sees:
+
+| | 60 Hz | 120 Hz |
+| --- | --- | --- |
+| half a refresh: the SDK's "while the frame is lit" term alone | 8300 µs | 4200 µs |
+| one refresh: scanout reaches mid-screen (about half a refresh), then the middle of the hold (half) | 16700 µs | 8300 µs |
+
+LCD response and the monitor's own processing delay add to both and are not known. One refresh also
+brings a weave sent right after a vblank to the horizon Leia's adaptive path would use (about 33 ms
+at 60 Hz). An offset cannot remove everything: the top and bottom of the screen are lit about one
+refresh apart, and the picture is held for a whole refresh while the eyes move on. Both errors
+halve at 120 Hz. The offset is a time, not a fraction of a refresh, so tune it again after changing
+the refresh rate.
+
+**Tuning by eye.** In 3D, with the head tracked:
+1. Show a **static, high-contrast 3D image** (white shapes on black, clear depth) full screen. Check
+   that `srReweaves` rises, so the picture is only being re-woven. At a fixed refresh and offset 0,
+   `srHorizonUs` should also stay close to one refresh from sample to sample. If it jumps between
+   about 0 and about 16600 at 60 Hz, the vblank prediction itself is off by a refresh on some
+   frames; that shimmers too and no offset fixes it, so report it instead.
+2. Move the head side to side **steadily**, about 10 cm each way, one sweep a second. Keep the same
+   motion for every value.
+3. Set the offset live and compare 0, 8000, 16000 and 24000:
+
+   ```sh
+   hyprctl eval 'hl.config({ stereo_sr = { predict_offset_us = 8000 } })'
+   ```
+
+4. Too little: the image shimmers or doubles while the head moves, as if the 3D lags behind it. Too
+   much: it overshoots, worst when the head stops or turns around, and it may tremble with the head
+   still, because a longer prediction also amplifies tracker noise. Take the smallest value that
+   removes the shimmer, then refine in steps of 2000.
+5. Confirm with `hyprctl monitors`: `sr prediction: horizon N us, offset +8000 us`. The horizon
+   should rise by the offset.
+6. The value lasts until the next config reload. To keep it, put it in the config:
+
+   ```lua
+   if hl.features and hl.features.stereo_sr_predict then
+       hl.config({ stereo_sr = { predict_offset_us = 8000 } })
+   end
+   ```
+
+If no value helps, the horizon is not the cause of the shimmer.
+
+**Status.** `srPredictOffsetUs` is the configured offset. `srHorizonUs` is the horizon of the latest
+finished weave as the helper reports it (`srWeaverGetLatency` after the weave). **The result on the
+panel is pending:** nobody has tuned this by eye yet, so the default stays 0.
 
 ## 6. Lens policy
 
@@ -627,8 +702,9 @@ hl.monitor({ output = "desc:Samsung Electric Company Odyssey G90XF", mode = "384
 New options, section `stereo_sr` (`MS<…>("stereo_sr:…")` in `ConfigValues.cpp`, read on the main
 thread into atomics — no string reads on a hot path):
 
-*As built*: nine options. The delays, `capture` (§13.6), `present_wait_us` and `reweave`
-(§13.7), `vrr_in_3d` and `vrr_min_hz` (§5.6) are read every frame and apply live. `view_scale` applies when the rings are next built
+*As built*: ten options. The delays, `capture` (§13.6), `present_wait_us` and `reweave`
+(§13.7), `vrr_in_3d` and `vrr_min_hz` (§5.6) and `predict_offset_us` (§5.7) are read every frame and
+apply live. `view_scale` applies when the rings are next built
 (helper restart, or the monitor disabled and re-enabled), and `helper` at the next spawn.
 
 | option | type | default | meaning |
@@ -642,6 +718,7 @@ thread into atomics — no string reads on a hot path):
 | `reweave` | bool | true | an undamaged weaving frame re-weaves the last composite instead of compositing both eyes again; false = the Phase C behaviour (§13.7) |
 | `vrr_in_3d` | bool | true | with VRR enabled for the monitor, keep it on in 3D and pace the weave by content plus `vrr_min_hz`; false = VRR off in 3D and for 10 s after (§5.6) |
 | `vrr_min_hz` | int | 60 (1–1000) | with VRR on in 3D, re-weave when no frame came for 1/this seconds; capped at the mode's refresh (§5.6) |
+| `predict_offset_us` | int | 0 (−50000–100000) | added to the instant the weave predicts the eyes for, which is otherwise the start of scanout (§5.7) |
 
 Designed, not built yet: `contrast` (`srWeaverSetContrast`), `phase_adjust`
 (`srWeaverSetPhaseCenterAdjust`, 0.5 swaps the eyes), `notify` (the failure notification is built,
@@ -656,9 +733,9 @@ rule). *As built*, `hyprctl monitors` shows these for sr monitors only, as flat 
   `srProtocol` (the negotiated revision), `srFramesWoven`, `srSameFrame`, `srReweaves` (counters
   since the monitor came up), `srLateStreak` and `srRttUs` (the latest `WEAVE` → `WEAVE_DONE`); since
   §15 `srHelperSched` (the helper's live scheduling); since §5.6 `srPacing`, `srVrrMinHz` and
-  `srVrrLatencyUs`;
-- text: one `sr:` line with the same information plus the last loss reason, and an `sr frames:` line
-  with the counters.
+  `srVrrLatencyUs`; since §5.7 `srPredictOffsetUs` and `srHorizonUs`;
+- text: one `sr:` line with the same information plus the last loss reason, an `sr frames:` line
+  with the counters, and an `sr prediction:` line with the horizon and the offset.
 
 ## 9. GPU selection — and not waking the NVIDIA dGPU
 
@@ -1034,6 +1111,31 @@ One frame on a `stereo:sr` monitor:
   under the pacing, the measured commit-to-scanout time on DRM, and how games feel. All of it is
   §13.4 step 7e.
 
+### 13.3c Test results, `sr-predict` (2026-12-25)
+
+- **gtests, host:** 2000/2000 (3 new): `SrWeavePredict.*` (2: the offset is signed microseconds, 0
+  changes nothing, never before now, applies on top of the VRR target) and
+  `ConfigLuaFeatures.stereoSrPredictIsAdvertised`, which also runs §5.7's tuning command through the
+  `eval` that `hyprctl eval` uses.
+- **hyprtester, in the container** (`HYPXR_CTR_SUFFIX=-srp`, `--gpu amd`): the 20 `stereo*` cases,
+  19 pass; `stereoTaggedWindowSamplesOneHalfPerPane` failed (the known flake, §13.3a) and passed in a
+  second run with the two extended cases. The fake helper now reports target minus arrival time as
+  its horizon, sampled 12 times per row:
+
+  | path (60 Hz headless) | offset 0 | +40000 µs | −50000 µs |
+  | --- | --- | --- | --- |
+  | same frame | 0–16408 | 39935–56092 | 0 |
+  | one behind | 16671–33231 | 56640–73189 | — |
+  | VRR, 30 Hz minimum | 270–466 | 40259–40542 | — |
+
+  The helper PID does not change. Under VRR the re-weave rate (30.0/s and 29.5/s) and
+  `srVrrLatencyUs` (458 and 467 µs) are the same with and without the offset. The wide fixed-refresh
+  range is the headless output: its frames start at about the moment it calls a vblank, so "the next
+  vblank" is either now or a refresh away.
+- `hyprctl eval` from the command line, against the nested compositor: `ok`, and both `hyprctl
+  monitors` forms show the new offset. 200000 is refused with the maximum in the message.
+- **Not testable here:** what the offset looks like on the panel (§5.7).
+
 ### 13.4 Live test plan (user present, on the panel)
 
 Deploy:
@@ -1120,6 +1222,8 @@ Same-frame present and re-weave (§13.7):
   `stereo_sr:present_wait_us = 4000` versus `0` (0 is the old one-refresh-behind path), and with
   `stereo_sr:reweave = false` (always composite). The weave's prediction horizon is now about one
   refresh, not two; the helper log's `horizon` should show about 16 ms at 60 Hz.
+- If the 3D shimmers while the head moves over a still picture, tune `stereo_sr:predict_offset_us`
+  as in §5.7 and report the value that looks best and the refresh rate.
 - Watch for anything stale or torn under head motion with the desktop still (a re-weave shows the
   last composite for the new eye position; nothing else should move).
 - At 165 Hz over DP, if the helper misses the 4 ms budget, `late in a row` appears on the
@@ -1459,7 +1563,7 @@ end
 The `stereo_sr` key covers both the monitor field and the `stereo_sr` options below, except the
 ones that came later and have a key of their own: `capture` (`hl.features.stereo_sr_capture`),
 `present_wait_us` with `reweave` (`hl.features.stereo_sr_present`), and `vrr_in_3d` with
-`vrr_min_hz` (`hl.features.stereo_sr_vrr`).
+`vrr_min_hz` (`hl.features.stereo_sr_vrr`), and `predict_offset_us` (`hl.features.stereo_sr_predict`).
 
 **Tag windows.** Use exactly the tags `stereo:sbs` uses:
 - a window rule `stereo = "sbs"` (full-width side by side) or `stereo = "hsbs"` (half-width), with
@@ -1483,6 +1587,7 @@ hl.window_rule({ match = { class = "^(mpv)$" }, stereo = "sbs" })
 | `reweave` | true | when nothing on the monitor changed, weave the last picture again for your new eye position instead of drawing both eyes again |
 | `vrr_in_3d` | true | if VRR is on for the monitor (`misc:vrr` or the rule's `vrr`), keep it on in 3D: new frames show as soon as they are ready. `false` turns VRR off while 3D is on (and for 10 s after); use it if the monitor misbehaves with VRR and 3D together |
 | `vrr_min_hz` | 60 | with VRR on in 3D, how often at least the 3D image is updated for your eye position when nothing on screen changes (at most the monitor's refresh rate) |
+| `predict_offset_us` | 0 | predict your eye position this many microseconds further ahead. Raise it if the 3D shimmers while you move your head, lower it if it overshoots; §5.7 has a tuning procedure |
 | `helper` | "" | path to `hypxr-srweave` if it is not installed or next to the Hyprland binary |
 
 **See what it is doing.** `hyprctl monitors` shows an `sr:` line: helper state and PID, whether it
@@ -1508,7 +1613,7 @@ background; the details are in the Hyprland log and the `sr:` line).
   `capture = "sbs"`, both eyes side by side).
 
 The wiki PR documenting `stereo = "sr"` and the `stereo_sr` section (now including `capture`,
-`present_wait_us`, `reweave`, `vrr_in_3d` and `vrr_min_hz`) is still to be written (AGENTS.md
+`present_wait_us`, `reweave`, `vrr_in_3d`, `vrr_min_hz` and `predict_offset_us`) is still to be written (AGENTS.md
 config rule). It goes with the
 existing `stereo:sbs` wiki PR.
 
