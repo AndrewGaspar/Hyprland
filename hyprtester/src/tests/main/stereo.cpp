@@ -2166,6 +2166,27 @@ TEST_CASE(stereoSrCaptureIsNotWoven) {
     EXPECT(monitorField(SR_MON, "srWeaving"), std::string("false"));
 }
 
+// The prediction horizon of the latest weaves, sampled over ~0.5 s: what the fake helper computed from
+// the target it received (the real one reports what the weaver used).
+struct SHorizonRange {
+    long long min = -1, max = -1;
+};
+static SHorizonRange sampleSrHorizon(const char* mon, const char* label) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the frames woven before the last change
+    SHorizonRange r;
+    for (int i = 0; i < 12; ++i) {
+        long long us = -1;
+        try {
+            us = std::stoll(monitorField(mon, "srHorizonUs"));
+        } catch (...) { return {}; }
+        r.min = i == 0 ? us : std::min(r.min, us);
+        r.max = std::max(r.max, us);
+        std::this_thread::sleep_for(std::chrono::milliseconds(27));
+    }
+    NLog::log("{}stereo:sr horizon [{}]: {}..{} us, offset {}", Colors::YELLOW, label, r.min, r.max, monitorField(mon, "srPredictOffsetUs"));
+    return r;
+}
+
 // stereoSrSameFrameAndReweave — the two stereo:sr frame-cost levers (docs/openxr/13-stereo-sr.md
 // §5.3 as built), driven by the fake helper (which answers a WEAVE as soon as its acquire fence
 // signals). What it pins: a weaving output presents THIS frame's weave (srSameFrame follows
@@ -2310,7 +2331,8 @@ TEST_CASE(stereoSrSameFrameAndReweave) {
         getFromSocket(std::format("/output remove {}", SR_MON));
         getFromSocket("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', 'ok')");
         getFromSocket("/dismissnotify");
-        getFromSocket("/eval hl.config({ stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, present_wait_us = 4000, reweave = true } })");
+        getFromSocket(
+            "/eval hl.config({ stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, present_wait_us = 4000, reweave = true, predict_offset_us = 0 } })");
     }};
 
     ASSERT(setup("ok"), true);
@@ -2336,6 +2358,27 @@ TEST_CASE(stereoSrSameFrameAndReweave) {
     EXPECT(BOTH.reweaves * 2 >= BOTH.woven, true);
     EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
 
+    // stereo_sr:predict_offset_us moves the target of the next weaves, with the same helper process.
+    // Same frame, 60 Hz: the target is the next vblank, so the horizon without an offset is at most
+    // one refresh; further back than now is a zero horizon
+    {
+        const auto PID = monitorField(SR_MON, "srHelperPid");
+        EXPECT(monitorField(SR_MON, "srPredictOffsetUs"), std::string("0"));
+        const auto NONE = sampleSrHorizon(SR_MON, "same frame, no offset");
+        EXPECT(NONE.min >= 0 && NONE.max <= 17000, true);
+        OK(getFromSocket("/eval hl.config({ stereo_sr = { predict_offset_us = 40000 } })"));
+        const auto AHEAD = sampleSrHorizon(SR_MON, "same frame, +40 ms");
+        EXPECT(AHEAD.min >= 35000 && AHEAD.max <= 57000, true);
+        EXPECT(monitorField(SR_MON, "srPredictOffsetUs"), std::string("40000"));
+        EXPECT(getFromSocket("/monitors").contains("offset +40000 us"), true);
+        OK(getFromSocket("/eval hl.config({ stereo_sr = { predict_offset_us = -50000 } })"));
+        const auto BACK = sampleSrHorizon(SR_MON, "same frame, -50 ms");
+        EXPECT(BACK.min == 0 && BACK.max == 0, true);
+        OK(getFromSocket("/eval hl.config({ stereo_sr = { predict_offset_us = 0 } })"));
+        EXPECT(monitorField(SR_MON, "srHelperPid"), PID);
+        EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
+    }
+
     // as built before: every weaving frame composites both eyes
     OK(getFromSocket("/eval hl.config({ stereo_sr = { reweave = false } })"));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -2350,6 +2393,13 @@ TEST_CASE(stereoSrSameFrameAndReweave) {
     const auto BEHIND = measure("one behind, no re-weave (the v1 path)", 2000);
     EXPECT(BEHIND.woven >= 60, true);
     EXPECT(BEHIND.sameFrame * 10 <= BEHIND.woven, true);
+    // one behind aims one refresh later; the offset goes on top of that too
+    const auto BEHINDNONE = sampleSrHorizon(SR_MON, "one behind, no offset");
+    EXPECT(BEHINDNONE.min >= 12000 && BEHINDNONE.max <= 34000, true);
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { predict_offset_us = 40000 } })"));
+    const auto BEHINDAHEAD = sampleSrHorizon(SR_MON, "one behind, +40 ms");
+    EXPECT(BEHINDAHEAD.min >= 52000 && BEHINDAHEAD.max <= 74000, true);
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { predict_offset_us = 0 } })"));
 
     OK(getFromSocket("/eval hl.config({ stereo_sr = { present_wait_us = 8000, reweave = true } })"));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -2465,7 +2515,8 @@ TEST_CASE(stereoSrVrrIn3D) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         getFromSocket("/dismissnotify");
-        getFromSocket("/eval hl.config({ misc = { vrr = 0 }, stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, vrr_in_3d = true, vrr_min_hz = 60 } })");
+        getFromSocket("/eval hl.config({ misc = { vrr = 0 }, stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, vrr_in_3d = true, vrr_min_hz = 60, "
+                      "predict_offset_us = 0 } })");
     }};
 
     getFromSocket(std::format("/output remove {}", SR_MON));
@@ -2494,6 +2545,23 @@ TEST_CASE(stereoSrVrrIn3D) {
     EXPECT(IDLE.woven >= 30 && IDLE.woven <= 90, true);
     EXPECT(IDLE.reweaves * 10 >= IDLE.woven * 8, true);
     EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
+
+    // the prediction offset moves the target and nothing else: the re-weave rate and the measured
+    // commit-to-scanout time stay what they were
+    {
+        const auto LATENCY = num("srVrrLatencyUs");
+        const auto NONE    = sampleSrHorizon(SR_MON, "VRR, no offset");
+        OK(getFromSocket("/eval hl.config({ stereo_sr = { predict_offset_us = 40000 } })"));
+        const auto AHEAD = sampleSrHorizon(SR_MON, "VRR, +40 ms");
+        EXPECT(NONE.min >= 0 && NONE.max < 30000, true);
+        EXPECT(AHEAD.min >= 35000 && AHEAD.max < 70000, true);
+        const auto RATE = measure("VRR, vrr_min_hz 30, still scene, +40 ms prediction", 2000);
+        EXPECT(RATE.woven >= 30 && RATE.woven <= 90, true);
+        const auto LATENCYAFTER = num("srVrrLatencyUs");
+        NLog::log("{}stereo:sr commit to scanout: {} us without the offset, {} us with it", Colors::YELLOW, LATENCY, LATENCYAFTER);
+        EXPECT(std::abs(LATENCYAFTER - LATENCY) < 15000, true);
+        OK(getFromSocket("/eval hl.config({ stereo_sr = { predict_offset_us = 0 } })"));
+    }
 
     // vrr_min_hz is capped at the mode's refresh
     OK(getFromSocket("/eval hl.config({ stereo_sr = { vrr_min_hz = 500 } })"));

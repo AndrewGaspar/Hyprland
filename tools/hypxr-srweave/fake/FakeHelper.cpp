@@ -3,7 +3,8 @@
 // weave bookkeeping, lens commands, loss and respawn) in a headless test compositor. Never
 // installed. It imports nothing: buffers are accepted by id, WEAVE waits for the acquire fence and
 // answers "woven" without touching the output (whose contents are therefore undefined) — except in
-// `pattern` mode, below.
+// `pattern` mode, below. WEAVE_DONE reports the horizon the real helper would give the weaver: the
+// WEAVE's target minus the time it arrived.
 //
 // The compositor starts it with fixed arguments, so it is configured from the environment:
 //   HYPXR_SRWEAVE_FAKE_PANEL  WxH the panel reports (default 1920x1080)
@@ -163,6 +164,8 @@ int main(int argc, char** argv) {
                 } else if constexpr (std::is_same_v<T, SWeave>) {
                     if (MODE == "stall")
                         return;
+                    const auto NOWNS  = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                    const auto TARGET = m.targetPresentNs;
                     if (m.acquireFence.isValid()) {
                         pollfd p{.fd = m.acquireFence.get(), .events = POLLIN, .revents = 0};
                         poll(&p, 1, 1000);
@@ -178,11 +181,12 @@ int main(int argc, char** argv) {
                     }
                     lastInput = m.inputId;
                     SWeaveDone done;
-                    done.frameId  = m.frameId;
-                    done.outputId = m.outputId;
-                    done.status   = STATUS_OK;
-                    done.flags    = DONE_WOVEN;
-                    done.tracking = TRACKING_SIMULATED;
+                    done.frameId   = m.frameId;
+                    done.outputId  = m.outputId;
+                    done.status    = STATUS_OK;
+                    done.flags     = DONE_WOVEN;
+                    done.horizonUs = TARGET > NOWNS ? static_cast<uint32_t>((TARGET - NOWNS) / 1000) : 0U;
+                    done.tracking  = TRACKING_SIMULATED;
                     (void)Transport::send(fd, done, ++seq);
                     if (++weaves == 1 || weaves % 600 == 0)
                         std::println(stderr, "fake helper: {} weaves, {} re-weaves", weaves, reweaves);
