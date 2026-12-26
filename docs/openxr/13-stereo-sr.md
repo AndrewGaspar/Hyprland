@@ -2,7 +2,8 @@
 
 Status: **design (Phase A), standalone helper (Phase B), compositor integration (Phase C, §13),
 captures (§13.6), same-frame present and re-weave (§13.7), self-gates only while weaving and a
-failure notification (§5.4, §7, §13.3a), weave thread scheduling (§15).** Phase C is built and
+failure notification (§5.4, §7, §13.3a), weave thread scheduling (§15), VRR kept on in 3D
+(§5.6, §13.3b).** Phase C is built and
 tested headless; the first live run on the panel is the user's (§13.4). Where the design sections
 below differ from what was built, an "As built" note says so. §14 is the user
 guide. Background research, the Windows stack, the EULA position and the hardware facts are in
@@ -20,7 +21,7 @@ installed, EULA accepted by the user) and its Apache-2.0 C API, and never throug
 
 Goals:
 
-1. `monitor = DP-4, 3840x2160@60, …, stereo:sr` (Lua `stereo = "sr"`) turns an SR panel into a
+1. `monitor = desc:Samsung Electric Company Odyssey G90XF, 3840x2160@60, …, stereo:sr` (Lua `stereo = "sr"`) turns an SR panel into a
    stereo output that shows everything the existing stereo pipeline already produces — windows
    tagged `stereo sbs|hsbs` (mpv via `contrib/mpv-hypxr-stereo.lua`, game mods that output classic
    SBS, `xdg-toplevel-tag` declarations) and, optionally, depth tiers — **in glasses-free 3D**.
@@ -331,7 +332,9 @@ eyes side by side or the woven image (§13.6).
   `CMonitor::updateStereoCursorLock`). The cursor is drawn into both panes at zero disparity (the
   existing stereo cursor rule) and is woven like any 2D pixel.
 - **VRR** is forced off on the output while the weave path is active (the weaver's prediction and our
-  target time assume a fixed refresh) and restored in bypass.
+  target time assume a fixed refresh) and restored in bypass. *As built (`sr-vrr`, §5.6):* only
+  with `stereo_sr:vrr_in_3d = false`, or on a monitor without VRR configured. By default VRR stays
+  as configured in 3D and the weave is paced for it.
 - **Tearing** is refused while weaving.
 - **Direct scanout of clients** stays blocked while weaving (`DS_BLOCK_STEREO`) and works as usual in
   bypass — a fullscreen 2D game on the SR monitor in bypass is a stock monitor.
@@ -347,7 +350,7 @@ touched VRR.
 | gate | engaged | released |
 |---|---|---|
 | software cursor, no scanout/solitary/tearing | from the **first frame that wants 3D** (stereo content visible, output on, unlocked) while the helper can weave, i.e. at the start of the 250 ms on delay; while weaving; while the lens request stands | once the lens request is withdrawn (the 2D frame that sends `SET_LENS OFF` was presented) **and** `lens_off_delay_ms` has passed since 3D was last wanted |
-| VRR off | same as above | `max(lens_off_delay_ms, 10 s)` after 3D was last wanted |
+| VRR off | same as above, but only without VRR in 3D (§5.6) | `max(lens_off_delay_ms, 10 s)` after 3D was last wanted |
 
 Why it is glitch-free:
 - **Rising edge.** The weave decision (`CWeaveController::beginFrame`) now runs at the top of
@@ -386,7 +389,10 @@ Why it is glitch-free:
   falling edge is queued from the lens-off frame's `framePresented`, and an idle hold runs out on
   the gate timer.
 
-**VRR decision.** VRR is not toggled on every 2D↔3D transition. A VRR change on a mode-1 (`vrr = 1`)
+**VRR decision.** *As built (`sr-vrr`):* this paragraph is now the fallback. With VRR configured
+for the monitor and `stereo_sr:vrr_in_3d` on (the default), VRR is never toggled at a 3D
+transition at all (§5.6); what follows applies with `vrr_in_3d = false`, and on a monitor with VRR
+off, where it changes nothing. VRR is not toggled on every 2D↔3D transition. A VRR change on a mode-1 (`vrr = 1`)
 output is a commit of its own, and some drivers and panels hiccup or change brightness on it. So VRR
 goes off at the start of the on delay — the commit lands on a 2D frame, before the first woven frame
 — and comes back only 10 s (`SWeavePolicy::vrrHoldMs`, not an option) after stereo content was last
@@ -395,7 +401,8 @@ for good restores the user's VRR setting (`misc:vrr` or the rule's `vrr`) 10 s l
 `ensureVRR` call is queued on the event loop, never made from the render path. With `vrr = 0` none of
 this does anything.
 
-`hyprctl monitors` shows the applied set as `srGates` (`none`, `vrr`, `cursor+scanout+vrr`) and the
+`hyprctl monitors` shows the applied set as `srGates` (`none`, `vrr`, `cursor+scanout+vrr`, and
+under VRR in 3D `cursor+scanout`) and the
 `sr:` text line as `gates …`; `solitaryBlockedBy` and `directScanoutBlockedBy` show `STEREO` exactly
 while the cursor/scanout gates hold.
 
@@ -414,9 +421,94 @@ the weaver's prediction horizon:
   frame (the adaptive horizon is off, which is what we want: we know better than its frame-interval
   estimate).
 
+*As built (`sr-vrr`):* under VRR there is no vblank grid to predict from; §5.6 says how the target
+is computed then. The helper side is unchanged and already per weave: `setTarget` runs
+immediately before every `srWeaverWeave`, and `srWeaverSetLatency` switches the weaver's adaptive
+horizon off (`sr_weaver.h`: the adaptive path, `srWeaverSetLatencyInFrames`, derives the horizon
+from the application's own mean frame interval plus one refresh, and stays off until
+`srWeaverSetLatencyInFrames` is called again, which nothing does). So a horizon that changes every
+frame reaches the weaver as it is (§13.3b measures it).
+
 Late latching stays enabled (runtime default) and `srWeaverWeaveSubmittedVulkan` is always called, so
 queued frames re-sample the eyes. `WEAVE_DONE.horizonUs` reports `srWeaverGetLatency` so the
 compositor log can show the horizon actually used.
+
+### 5.6 VRR in 3D (`sr-vrr`, as built)
+
+Before this, a weaving monitor forced VRR off. A weave follows the viewer's eyes, so the monitor
+presented every vblank, and under VRR that would pin the panel at its maximum refresh anyway. Now,
+when VRR is enabled for the monitor (the rule's `vrr`, else `misc:vrr`; `CMonitor::configuredVRR`)
+and `stereo_sr:vrr_in_3d` is on (the default), VRR stays as the user configured it in 3D, and the
+weave is paced for VRR:
+
+1. **Content frames present at once.** A frame with damage (a game or video frame, a cursor move,
+   an animation) composites both eyes, packs, weaves and presents right away, exactly as at a
+   fixed refresh (§13.7). Under VRR the scanout follows that commit, so the panel's refresh follows
+   the content.
+2. **A re-weave only after a gap.** When no frame came for `1 / stereo_sr:vrr_min_hz` seconds
+   (default 60 Hz, 16.7 ms), the monitor schedules a frame without damage, which is §13.7's
+   re-weave of the last composite for the eyes' new position. The eye-tracking camera runs at
+   60 fps, so re-weaving faster than that adds little. The rate is capped at the mode's refresh.
+   It would also be raised to the panel's minimum VRR refresh, but the compositor does not know
+   that: aquamarine reports only `vrr_capable` (the DRM connector property) and parses no range
+   from the EDID (the display range limits descriptor or a DisplayID adaptive-sync block), and the
+   kernel exposes amdgpu's `vrr_range` only in debugfs. So the clamp is to the mode's refresh only
+   (`SrWeave::vrrWeaveHz` takes the minimum as an optional, for when it becomes known). Below the
+   panel's minimum the panel repeats the last weave itself, which is harmless.
+3. **Cost of a re-weave right before a content frame.** A re-weave that commits just before a
+   content frame is ready makes that frame wait for the re-weave's scanout to start and for the
+   panel's minimum frame interval: at most one interval at the mode's refresh (6.1 ms at 165 Hz,
+   16.7 ms at 60 Hz). That is accepted. With the default 60 Hz minimum on a 60 Hz mode, every gap
+   longer than a refresh is re-woven, so VRR there mostly removes the vblank quantization of
+   content frames; on a 165 Hz mode it lets the panel run anywhere between 60 Hz and 165 Hz.
+
+**Scheduling** (`CWeaveController::scheduleNextFrame`, called at `renderMonitor`'s tail where the
+old per-vblank `scheduleFrame` was). While the output wants continuous frames (weaving or a
+debounce running):
+- at a fixed refresh, or when adaptive sync is not actually on (the driver refused it, a mode-2
+  `vrr` monitor with nothing fullscreen, `vrr_in_3d = false`), it schedules a frame every vblank, as
+  before;
+- under VRR it schedules nothing for damage (damage schedules its own frame, as on any monitor)
+  and arms one timer if it is idle. The timer reads the deadline when it fires: the start of the
+  last frame (`beginFrame`) plus the interval. If a frame came in between it re-arms for the
+  remaining time; if not, it schedules one frame and re-arms itself for one interval as a
+  backstop (so a frame that never reaches the tail cannot stop the weave). One timer, never more
+  than one scheduled frame, and nothing is re-armed per frame. A frame scheduled while one is in
+  flight coalesces in aquamarine as before.
+
+"VRR is on" is the output's committed `adaptiveSync`, or, for an output the user created
+(headless, nested), Hyprland's own `m_vrrActive`, which is always true there; that is what lets the
+container test pin the pacing. The gate timer, the lens-off frame and a lost helper are untouched:
+they never depended on per-vblank frames (§5.4), the debounce frames are paced by the same timer,
+and a lost helper ends `wantsContinuousFrames`, so the timer just stops re-arming. Captures keep
+their rule (§13.6): while a copy buffer is needed every weaving frame composites, so the paced
+frames are full ones. Nothing here waits on the CPU; the bounded `present_wait_us` wait is
+unchanged, and no new work runs inside a `CScopedNormalPolicy` section (§15).
+
+**Prediction.** The Linux runtime has no absolute target time (`srWeaverSetTargetTime` and
+`srGetTimeUs` answer FUNCTION_UNSUPPORTED), so the helper turns `targetPresentNs` into
+`srWeaverSetLatency(target − now)` right before each weave (§5.5). Under VRR "last vblank + one
+refresh" means nothing: scanout starts as soon as the commit's GPU work is done, once the panel's
+minimum frame interval has passed since the last scanout. So the target of a same-frame weave is
+`max(now + L, lastScanout + 1/modeHz)` (`SrWeave::vrrTargetPresentNs`), where L is the measured
+commit-to-scanout time: the time from a same-frame weave's send to the presentation timestamp of
+its frame, averaged (1/8 weight, samples over 50 ms dropped, a frame that never presents measures
+nothing). Until the first sample L is 0. A frame that shows the previous weave (the helper was
+late) aims one re-weave interval later. `hyprctl monitors` shows L as `srVrrLatencyUs`.
+
+**Gates.** `SWeavePolicy::vrrIn3D` makes `gatesFor` leave `noVRR` false, so `ensureVRR` applies the
+user's setting throughout, weaving included, and the 10 s hold never starts; the gate set while
+weaving is `cursor+scanout`. A live change of `vrr_in_3d` or `misc:vrr` is a gate edge like any
+other: the next frame's `updateGates` queues `ensureVRR`.
+
+**Fallback.** `stereo_sr:vrr_in_3d = false` restores the old behaviour exactly: VRR off from the
+first frame that wants 3D until 10 s after the last, every-vblank pacing, the vblank-grid target.
+It is the switch to use if the panel's firmware drops VRR, flickers or misbehaves while the lens
+is on (unknown until tested on the panel, §13.4). Monitors with VRR off never see any of this.
+
+Status: `hyprctl monitors` adds `srPacing` (`vblank` or `vrr`), `srVrrMinHz` (the clamped rate) and
+`srVrrLatencyUs`; the `sr frames:` text line ends with `pacing vblank` or `pacing vrr (re-weave at
+60 Hz or more, commit to scanout N us)`.
 
 ## 6. Lens policy
 
@@ -528,15 +620,15 @@ Kill discipline: only the tracked child pid (verified through the pidfd), never 
 New monitor value (no change to any existing option or value):
 
 ```lua
-hl.monitor({ output = "DP-4", mode = "3840x2160@60", position = "2560x0", scale = 1.5, stereo = "sr" })
--- legacy token form, same parser: monitor = DP-4, 3840x2160@60, 2560x0, 1.5, stereo:sr
+hl.monitor({ output = "desc:Samsung Electric Company Odyssey G90XF", mode = "3840x2160@60", position = "2560x0", scale = 1.5, stereo = "sr" })
+-- legacy token form, same parser: monitor = desc:Samsung Electric Company Odyssey G90XF, 3840x2160@60, 2560x0, 1.5, stereo:sr
 ```
 
 New options, section `stereo_sr` (`MS<…>("stereo_sr:…")` in `ConfigValues.cpp`, read on the main
 thread into atomics — no string reads on a hot path):
 
-*As built*: seven options. The delays, `capture` (§13.6), `present_wait_us` and `reweave`
-(§13.7) are read every frame and apply live. `view_scale` applies when the rings are next built
+*As built*: nine options. The delays, `capture` (§13.6), `present_wait_us` and `reweave`
+(§13.7), `vrr_in_3d` and `vrr_min_hz` (§5.6) are read every frame and apply live. `view_scale` applies when the rings are next built
 (helper restart, or the monitor disabled and re-enabled), and `helper` at the next spawn.
 
 | option | type | default | meaning |
@@ -548,6 +640,8 @@ thread into atomics — no string reads on a hot path):
 | `capture` | `2d` \| `sbs` \| `woven` | `2d` | what screenshots, screen sharing and mirrors of the panel get while it weaves (§13.6) |
 | `present_wait_us` | int | 4000 (0–16000) | how long a weaving frame waits for its own weave before it shows the previous one; 0 = always the previous one (C1, one refresh behind) (§13.7) |
 | `reweave` | bool | true | an undamaged weaving frame re-weaves the last composite instead of compositing both eyes again; false = the Phase C behaviour (§13.7) |
+| `vrr_in_3d` | bool | true | with VRR enabled for the monitor, keep it on in 3D and pace the weave by content plus `vrr_min_hz`; false = VRR off in 3D and for 10 s after (§5.6) |
+| `vrr_min_hz` | int | 60 (1–1000) | with VRR on in 3D, re-weave when no frame came for 1/this seconds; capped at the mode's refresh (§5.6) |
 
 Designed, not built yet: `contrast` (`srWeaverSetContrast`), `phase_adjust`
 (`srWeaverSetPhaseCenterAdjust`, 0.5 swaps the eyes), `notify` (the failure notification is built,
@@ -561,7 +655,8 @@ rule). *As built*, `hyprctl monitors` shows these for sr monitors only, as flat 
   `srTracking`, `srPane`, `srPanel`, `srLosses`, `srGates` (§5.4 as built); since §13.7 also
   `srProtocol` (the negotiated revision), `srFramesWoven`, `srSameFrame`, `srReweaves` (counters
   since the monitor came up), `srLateStreak` and `srRttUs` (the latest `WEAVE` → `WEAVE_DONE`); since
-  §15 `srHelperSched` (the helper's live scheduling);
+  §15 `srHelperSched` (the helper's live scheduling); since §5.6 `srPacing`, `srVrrMinHz` and
+  `srVrrLatencyUs`;
 - text: one `sr:` line with the same information plus the last loss reason, and an `sr frames:` line
   with the counters.
 
@@ -742,6 +837,7 @@ Self-test results (300 frames each, 60 Hz pacing, one frame in flight, simulated
 | helper install path compiled in (`HYPXR_SRWEAVE_INSTALL_PATH`) | root `CMakeLists.txt` |
 | helper: withdraw the lens first thing, `lens preference check` after 2 s, die with the parent | `tools/hypxr-srweave/Helper.cpp`, `main.cpp` |
 | fake helper (protocol only, no SR, no GPU) + hyprtester case | `tools/hypxr-srweave/fake/`, `hyprtester/src/tests/main/stereo.cpp` (`stereoSrFakeHelperLifecycle`) |
+| VRR in 3D (§5.6): the VRR-less gate set, content-paced scheduling with the minimum-rate timer, the VRR target time | `WeaveState` (`vrrWeaveHz`, `vrrReweaveWaitUs`, `vrrTargetPresentNs`, `vrrUpdateLatencyNs`), `CWeaveController::scheduleNextFrame/onPacingTimer`, `CMonitor::configuredVRR`, `stereoSrVrrIn3D` |
 | captures of a weaving monitor (§13.6): `stereo_sr:capture`, the mirror copy of a two-eye frame | `render/OpenGL.cpp` (`saveStereoSrMirror`), `output/srweave/WeaveState.{hpp,cpp}` (`captureModeFor`), the fake's `pattern` mode, `stereoSrCaptureIsNotWoven` |
 
 One frame on a `stereo:sr` monitor:
@@ -886,6 +982,58 @@ One frame on a `stereo:sr` monitor:
     too, and fails identically on the base in the same image (a separate build volume).
   Nothing in this change runs for a monitor that is not `stereo:sr`.
 
+### 13.3b Test results, `sr-vrr` (2026-12-25)
+
+- **gtests, host:** 1997/1997 (7 new):
+  - `SrWeaveVrrGates.*` (2): the gate set under VRR in 3D is `cursor+scanout` while weaving and
+    `none` right after the off delay, with no VRR deadline; with `vrrIn3D` false it is the old set;
+  - `SrWeaveVrr.*` (4): the rate clamp (mode cap, a known panel minimum raises it, an unknown one
+    does not), the re-weave deadline from the last frame (a frame in between moves it; due within
+    250 µs), the VRR target time (commit + latency, never before last scanout + one mode period),
+    the latency average (first sample, 1/8 weight, outliers dropped);
+  - `ConfigLuaFeatures.stereoSrVrrIsAdvertised`: the documented guard sets both new options.
+- **Real-helper selftest** (`hypxr-srweave-selftest --render-node /dev/dri/renderD129 --input
+  3840x1080 --frames 300 --horizons-us 3000,6060,12000,16667,33333`; real weaver, headless, no lens,
+  simulated viewer, NVIDIA guard clean). Each weave asked for a different horizon, as VRR pacing
+  does; the horizon the weaver reported using (`srWeaverGetLatency`, in `WEAVE_DONE.horizonUs`)
+  followed every request, 300/300 within 1 ms below it, which is the IPC time between the send and
+  the helper's `setTarget`:
+
+  | requested µs | weaver used, p50 / min / max µs |
+  | --- | --- |
+  | 3000 | 2780 / 2680 / 2947 |
+  | 6060 | 5905 / 5730 / 6016 |
+  | 12000 | 11831 / 11675 / 11966 |
+  | 16667 | 16494 / 16346 / 16623 |
+  | 33333 | 33140 / 33002 / 33281 |
+
+  `WEAVE_DONE` p50/p95 465/737 µs, release fence 1821/2242 µs, output classified woven. So the
+  per-weave latency reaches the weaver unchanged and nothing adaptive overrides it.
+- **hyprtester, in the container** (`HYPXR_CTR_SUFFIX=-srv scripts/xr-container.sh test --full
+  --build --gpu amd`, all 19 `stereo*` cases plus `realtimeSchedulingStatus` and
+  `processSpawning`): 21/21 pass, `stereoTaggedWindowSamplesOneHalfPerPane` included this time.
+  The new `stereoSrVrrIn3D` (headless 1920x1080@60 SR output, fake helper, one still `stereo sbs
+  always` window, `misc:vrr = 1`, `vrr_min_hz = 30`) measured, over 2 s each:
+
+  | configuration | woven frames/s | re-weaves | `srPacing` | `srGates` |
+  | --- | --- | --- | --- | --- |
+  | VRR in 3D, still scene | 30.0 | 58 of 60 | `vrr` | `cursor+scanout` |
+  | VRR in 3D, cursor moving (damage) | 59.6 | — | `vrr` | `cursor+scanout` |
+  | VRR in 3D, mirrored (a copy buffer every frame) | 30.0 | 0 | `vrr` | `cursor+scanout` |
+  | `vrr_in_3d = false` | 60.0 | 120 of 120 | `vblank` | `cursor+scanout+vrr` |
+  | `misc:vrr = 0` | 60.0 | 119 of 120 | `vblank` | `cursor+scanout+vrr` |
+
+  `vrr_min_hz = 500` reads back as `srVrrMinHz 60.00` (the mode cap). Leaving 3D under VRR goes to
+  `srGates none` within the off delay, with no 10 s VRR stage. The headless output has no adaptive
+  sync of its own and still waits for its 60 Hz tick after a scheduled frame, so a minimum rate
+  that is not a divisor of 60 Hz rounds down to one there (45 Hz would show as 30); on a real VRR
+  panel the scanout follows the commit. The headless outputs count as VRR through Hyprland's
+  `m_vrrActive` (§5.6), so the real `adaptiveSync` commit path and `hyprctl monitors`' `vrr: true`
+  are for the live test.
+- **Not testable here:** whether the Odyssey keeps VRR with the lens on, the panel's real refresh
+  under the pacing, the measured commit-to-scanout time on DRM, and how games feel. All of it is
+  §13.4 step 7e.
+
 ### 13.4 Live test plan (user present, on the panel)
 
 Deploy:
@@ -897,10 +1045,12 @@ Deploy:
    binary at `~/code/hypxrland/build/tools/hypxr-srweave/hypxr-srweave`, so there is nothing to
    install and no `stereo_sr:helper` to set.
 3. Close any other SR application first (Leia's samples, the cube): their lens votes count too.
-4. Config: on the existing DP-4 rule, add `stereo = "sr"`, keeping the native mode:
-   `hl.monitor({ output = "DP-4", mode = "3840x2160@60", position = "2560x0", scale = 1.5, stereo = "sr" })`
-   (classic form: `monitor = DP-4, 3840x2160@60, 2560x0, 1.5, stereo:sr`). A reload is enough, no
-   relog needed for the rule itself; the fishfood binary needs the relog in step 1.
+4. Config: on the Odyssey's rule, matched by its description rather than its port (§14), add
+   `stereo = "sr"`, keeping the native mode:
+   `hl.monitor({ output = "desc:Samsung Electric Company Odyssey G90XF", mode = "3840x2160@60", position = "2560x0", scale = 1.5, stereo = "sr" })`
+   (classic form: `monitor = desc:Samsung Electric Company Odyssey G90XF, 3840x2160@60, 2560x0, 1.5, stereo:sr`).
+   A reload is enough, no relog needed for the rule itself; the fishfood binary needs the relog in
+   step 1. The monitor still shows up as `DP-4` in `hyprctl monitors` and the log below.
 
 Check:
 5. `hyprctl monitors` on DP-4 should show `stereo: sr (scanout 3840x2160, …)` and a line
@@ -916,8 +1066,9 @@ Check:
    `stereo_sr:view_scale = 1` is the A/B for text sharpness. It applies at the next helper start:
 toggle the rule to `stereo = "off"` and back.
 7. Close or move the content off DP-4: after about 1.5 s you should see 2D and the lens off, with
-   `lens OFF (a 2D frame on screen)` in the log, then `self-gates cursor+scanout+vrr -> vrr` and,
-   10 s later, `self-gates vrr -> none`.
+   `lens OFF (a 2D frame on screen)` in the log, then `self-gates cursor+scanout -> none` when VRR
+   is on for DP-4 (VRR in 3D, §5.6). With VRR off for DP-4, or `stereo_sr:vrr_in_3d = false`, it is
+   `self-gates cursor+scanout+vrr -> vrr` and, 10 s later, `self-gates vrr -> none`.
 
 The self-gates in 2D (`sr-gates`, §5.4 as built; nothing here needs the lens):
 7a. **Hardware cursor in 2D.** With nothing stereo on DP-4, `hyprctl monitors` shows `gates none`
@@ -938,9 +1089,24 @@ The self-gates in 2D (`sr-gates`, §5.4 as built; nothing here needs the lens):
     panel goes 2D, and only then does scanout come back and the cursor return to the hardware plane.
     Again, no flash and no cursor jump. Alt-tab quickly in and out of the stereo window several
     times: the lens must not toggle, and the log must show no `self-gates` lines during it.
-7e. **VRR** (only if VRR is on for DP-4 in the config): `hyprctl -j monitors` `vrr` goes `false` on
-    entering 3D, stays `false` for 10 s after leaving it, then returns to `true`. Note any visible
-    hiccup at either flip.
+7e. **VRR in 3D** (§5.6; needs VRR on for the Odyssey: `misc:vrr = 1`, or `vrr = 1` on its rule).
+    1. With 3D on, `hyprctl -j monitors` on DP-4 shows `"vrr": true`, `"srGates": "cursor+scanout"`
+       and `"srPacing": "vrr"`. The log shows no `self-gates` line with `vrr` in it: VRR is not
+       touched at the lens switch.
+    2. Idle weave rate: with the desktop still and 3D on, read `srFramesWoven` twice 10 s apart
+       (`hyprctl -j monitors | grep srFramesWoven`). The difference should be about 600 (60 Hz, the
+       default `vrr_min_hz`), not the mode's refresh × 10 (1650 at 165 Hz). At a 60 Hz mode both are
+       600; compare with `vrr_min_hz = 30` (about 300). The panel's OSD refresh counter, if the
+       Odyssey has one, should drop to about the same rate. Also note `srVrrLatencyUs` (the measured
+       commit-to-scanout time; expect a few ms).
+    3. A game below 60 fps (cap it at 45 with MangoHud or the game's limiter) and one above (90 or
+       120 at a 165 Hz mode), both with their `stereo` rule, so they are woven. Both should feel as
+       smooth in 3D as in 2D with VRR, with no judder and no flicker. Eye motion (move your head
+       sideways) should not look steppy during slow content; that is the 60 Hz re-weave.
+    4. Watch for the panel dropping VRR, flickering or blanking when the lens switches on with VRR
+       on. If it does, set `hl.config({ stereo_sr = { vrr_in_3d = false } })`: that is the old path
+       (`vrr` goes `false` on entering 3D, stays `false` for 10 s after leaving it, then returns to
+       `true`; `srPacing` `vblank`). Report which behaviour the panel needs.
 7f. **The failure notification.** Without touching the lens: set `stereo_sr:helper` to a path that
     does not exist and reload. One notification (`Glasses-free 3D on DP-4: the weave helper keeps
     failing (cannot start …)`) should appear once, not every retry. Set it back (`""`) and reload.
@@ -978,7 +1144,7 @@ Lens release on a helper crash (the one thing only the live panel can show):
 11. Also check:
     - DPMS off/on with 3D on: lens off, then back;
     - lock screen with 3D on: lens off while locked;
-    - disable the DP-4 rule (`stereo = "off"`): the helper exits (`SHUTDOWN` in the log) and the
+    - disable 3D on the Odyssey's rule (`stereo = "off"`): the helper exits (`SHUTDOWN` in the log) and the
       lens goes off;
     - relog: no helper left over (`pgrep -a hypxr-srweave` lists only the new one).
 
@@ -1020,11 +1186,17 @@ Captures while 3D is on (§13.6; keep the stereo content on DP-4 and the lens on
   Every frame composites both eyes then, so the capture stays fresh.
 - **The same-frame path needs `EGL_ANDROID_native_fence_sync`.** Without it, frames are shown one
   refresh behind, as in Phase C. It has not been verified on NVIDIA (§13.7).
-- **The self-gates** (software cursor, no direct scanout or tearing, VRR off) hold only while the
-  monitor weaves, from the start of the on delay until the lens is withdrawn and the off delay has
-  passed; VRR comes back 10 s after stereo content was last wanted (§5.4 as built). In 2D the monitor
-  is a plain monitor. Not verified on the panel yet (§13.4 steps 7a–7e). The VRR hold is fixed, not
-  an option.
+- **The self-gates** (software cursor, no direct scanout or tearing) hold only while the monitor
+  weaves, from the start of the on delay until the lens is withdrawn and the off delay has passed
+  (§5.4 as built). In 2D the monitor is a plain monitor. Not verified on the panel yet (§13.4 steps
+  7a–7e).
+- **VRR in 3D** (§5.6) is on by default where VRR is configured. Not verified on the panel: whether
+  the Odyssey keeps VRR with the lens on is unknown, hence the `stereo_sr:vrr_in_3d = false`
+  fallback, with which VRR is off in 3D and comes back 10 s after stereo content was last wanted
+  (the hold is fixed, not an option). The minimum weave rate is clamped to the mode's refresh only:
+  the panel's VRR range is not known to the compositor. A re-weave just before a content frame can
+  delay that frame by up to one refresh interval of the mode. Moving the cursor is damage, so it
+  presents at up to the mode's refresh, as on any monitor.
 - **A stereo-declared window is never scanned out directly** on an SR monitor, even in 2D, because
   its 2D picture is the left eye.
 - **Captures of a weaving SR monitor are one eye by default** (the left), not the 3D picture. Set
@@ -1240,6 +1412,13 @@ NVIDIA too). None of this could be tested here, where NVIDIA nodes are off limit
 3. The nvidia-drm commit takes the in-fence: no `Monitor state commit failed` with 3D on, and a woven
    frame that follows the eyes without tearing. aquamarine sets `IN_FENCE_FD` through the same
    `setExplicitInFence` the rest of the desktop uses, so nothing SR-specific is expected here.
+4. VRR in 3D (§5.6): with VRR on for the Odyssey, `hyprctl -j monitors` shows `"vrr": true` and
+   `"srPacing": "vrr"` with 3D on; if `vrr` is `false`, nvidia-drm refused adaptive sync on the
+   connector (the `Pending output … does not accept VRR` log line) and the weave falls back to
+   every-vblank pacing by itself. `srVrrLatencyUs` (commit to scanout) should be a few ms; much more
+   means the presentation timestamps are not what the prediction assumes, which would show as a
+   weave that lags head motion. Nothing in the pacing is vendor-specific: it reads only the
+   committed adaptive-sync state and the presentation timestamps.
 
 ## 14. User guide: glasses-free 3D on the Odyssey 3D
 
@@ -1254,14 +1433,18 @@ be SR-aware: content that works as side-by-side 3D on the XREAL works here uncha
 - HypXRland built with the LeiaSR SDK present, so `hypxr-srweave` is built.
 - The monitor at its native mode (3840x2160), unrotated.
 
-**Enable it.** On the monitor rule:
+**Enable it.** On the monitor rule, matched by the monitor's description so it follows the panel
+whichever port it is on:
 
 ```lua
-hl.monitor({ output = "DP-4", mode = "3840x2160@60", position = "2560x0", scale = 1.5, stereo = "sr" })
+hl.monitor({ output = "desc:Samsung Electric Company Odyssey G90XF", mode = "3840x2160@60", position = "2560x0", scale = 1.5, stereo = "sr" })
 ```
 
-The classic form is `monitor = DP-4, 3840x2160@60, 2560x0, 1.5, stereo:sr`. Any scale works; layout
-is the same as without `stereo`.
+The classic form is `monitor = desc:Samsung Electric Company Odyssey G90XF, 3840x2160@60, 2560x0, 1.5, stereo:sr`.
+`desc:` is a prefix match on the description Hyprland reports (`hyprctl monitors`, the
+`description:` line), which for this panel is `Samsung Electric Company Odyssey G90XF` followed by
+its serial number; leaving the serial out keeps the rule valid for any G90XF. Any scale works;
+layout is the same as without `stereo`.
 
 **Guarding a shared config.** Every HypXRland build reports the same `hl.version()`, and an older
 one given `stereo = "sr"` reports a config error and adds the rule without it. A config shared with
@@ -1269,13 +1452,14 @@ older builds tests `hl.features` instead (`nil` on builds older than the table i
 
 ```lua
 if hl.features and hl.features.stereo_sr then
-    hl.monitor({ output = "DP-4", stereo = "sr" })
+    hl.monitor({ output = "desc:Samsung Electric Company Odyssey G90XF", stereo = "sr" })
 end
 ```
 
 The `stereo_sr` key covers both the monitor field and the `stereo_sr` options below, except the
-ones that came later and have a key of their own: `capture` (`hl.features.stereo_sr_capture`), and
-`present_wait_us` with `reweave` (`hl.features.stereo_sr_present`).
+ones that came later and have a key of their own: `capture` (`hl.features.stereo_sr_capture`),
+`present_wait_us` with `reweave` (`hl.features.stereo_sr_present`), and `vrr_in_3d` with
+`vrr_min_hz` (`hl.features.stereo_sr_vrr`).
 
 **Tag windows.** Use exactly the tags `stereo:sbs` uses:
 - a window rule `stereo = "sbs"` (full-width side by side) or `stereo = "hsbs"` (half-width), with
@@ -1297,6 +1481,8 @@ hl.window_rule({ match = { class = "^(mpv)$" }, stereo = "sbs" })
 | `capture` | `"2d"` | what screenshots and screen sharing of the monitor show while it is in 3D: `"2d"` the left eye (what a normal screen shows), `"sbs"` both eyes as half side-by-side (to record 3D), `"woven"` the raw lenticular image |
 | `present_wait_us` | 4000 | how long a 3D frame waits for its own weave before it shows the previous one. 0 = always the previous one (one refresh more latency, never waits) |
 | `reweave` | true | when nothing on the monitor changed, weave the last picture again for your new eye position instead of drawing both eyes again |
+| `vrr_in_3d` | true | if VRR is on for the monitor (`misc:vrr` or the rule's `vrr`), keep it on in 3D: new frames show as soon as they are ready. `false` turns VRR off while 3D is on (and for 10 s after); use it if the monitor misbehaves with VRR and 3D together |
+| `vrr_min_hz` | 60 | with VRR on in 3D, how often at least the 3D image is updated for your eye position when nothing on screen changes (at most the monitor's refresh rate) |
 | `helper` | "" | path to `hypxr-srweave` if it is not installed or next to the Hyprland binary |
 
 **See what it is doing.** `hyprctl monitors` shows an `sr:` line: helper state and PID, whether it
@@ -1305,8 +1491,11 @@ is weaving, the lens state, the per-eye size, and which gates hold (`gates none`
 **In 2D it is an ordinary monitor.** Hardware cursor, direct scanout of fullscreen games and video,
 tearing and VRR all work as configured. While 3D is on, and from the moment stereo content appears
 (a quarter second before the panel switches), the monitor uses a software cursor and composites
-every frame; VRR is off from then until 10 seconds after the stereo content is gone, so short 2D
-breaks in a 3D film do not flip it.
+every frame. VRR stays on in 3D if it is on for the monitor: a game or video sets the refresh rate,
+and when nothing changes the 3D image is still updated `vrr_min_hz` times a second for your eye
+position. With `vrr_in_3d = false` (or VRR off for the monitor) VRR is off from the moment stereo
+content appears until 10 seconds after it is gone, so short 2D breaks in a 3D film do not flip it,
+and the 3D image is updated at every refresh.
 
 **If the helper fails**, the monitor stays 2D and one notification says so (it retries in the
 background; the details are in the Hyprland log and the `sr:` line).
@@ -1319,7 +1508,8 @@ background; the details are in the Hyprland log and the `sr:` line).
   `capture = "sbs"`, both eyes side by side).
 
 The wiki PR documenting `stereo = "sr"` and the `stereo_sr` section (now including `capture`,
-`present_wait_us` and `reweave`) is still to be written (AGENTS.md config rule). It goes with the
+`present_wait_us`, `reweave`, `vrr_in_3d` and `vrr_min_hz`) is still to be written (AGENTS.md
+config rule). It goes with the
 existing `stereo:sbs` wiki PR.
 
 ## 15. Weave thread scheduling and GPU queue priority
