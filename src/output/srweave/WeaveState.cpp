@@ -205,13 +205,13 @@ SGateSet SrWeave::gatesFor(bool weaving, bool lensOnRequested, std::optional<int
 
 const char* SrWeave::gatesName(const SGateSet& gates) {
     if (gates.softwareCursor && gates.noScanout && gates.noVRR)
-        return "cursor,scanout,vrr";
+        return "cursor+scanout+vrr";
     if (!gates.any())
         return "none";
     if (gates == SGateSet{.softwareCursor = false, .noScanout = false, .noVRR = true})
         return "vrr";
     if (gates == SGateSet{.softwareCursor = true, .noScanout = true, .noVRR = false})
-        return "cursor,scanout";
+        return "cursor+scanout";
     return "partial";
 }
 

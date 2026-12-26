@@ -62,7 +62,7 @@ namespace SrWeave {
     //     being respawned.
     //   - VRR: the same, but released only max(lensOffDelayMs, vrrHoldMs) after the last want.
     SGateSet    gatesFor(bool weaving, bool lensOnRequested, std::optional<int64_t> msSinceWant, const SWeavePolicy& policy);
-    const char* gatesName(const SGateSet& gates); // "none", "cursor,scanout,vrr", "vrr"
+    const char* gatesName(const SGateSet& gates); // "none", "cursor+scanout+vrr", "vrr"
 
     enum eHelperPhase : uint8_t {
         HELPER_STOPPED = 0, // never spawned

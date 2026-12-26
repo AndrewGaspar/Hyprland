@@ -331,7 +331,7 @@ TEST(SrWeaveGates, PureFunction) {
     EXPECT_EQ(gatesFor(false, false, 1500, p), NONE);
 
     EXPECT_STREQ(gatesName(NONE), "none");
-    EXPECT_STREQ(gatesName(ALL), "cursor,scanout,vrr");
+    EXPECT_STREQ(gatesName(ALL), "cursor+scanout+vrr");
     EXPECT_STREQ(gatesName(VRRONLY), "vrr");
 }
 
