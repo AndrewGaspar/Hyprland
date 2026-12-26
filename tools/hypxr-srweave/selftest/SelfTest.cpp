@@ -51,6 +51,8 @@ struct SOptions {
     uint32_t    inputW     = 0; // 0 = 2 x panel width
     uint32_t    inputH     = 0;
     int         frames     = 120;
+    int         freshEvery = 0;    // 0 = only the first frame is a fresh input; every other one re-weaves it
+    int         budgetUs   = 4000; // the compositor's stereo_sr:present_wait_us, for the same-frame hit rate
     bool        linear     = false;
     bool        lens       = false;
     bool        tracked    = false;
@@ -125,7 +127,8 @@ static bool parseSize(std::string_view s, uint32_t& w, uint32_t& h) {
 }
 
 static void usage() {
-    Log::line("usage: hypxr-srweave-selftest [--out DIR] [--render-node PATH] [--input WxH] [--frames N] [--linear] [--tracked] [--viewer x,y,z,ipd] [--lens] [--tag NAME] "
+    Log::line("usage: hypxr-srweave-selftest [--out DIR] [--render-node PATH] [--input WxH] [--frames N] [--fresh-every N] [--budget-us US] [--linear] [--tracked] [--viewer "
+              "x,y,z,ipd] [--lens] [--tag NAME] "
               "[--helper PATH] [--verbose]");
 }
 
@@ -434,6 +437,12 @@ int main(int argc, char** argv) {
         } else if (A == "--frames" && NEXT) {
             const auto V = ARGS[++i];
             std::from_chars(V.data(), V.data() + V.size(), opt.frames);
+        } else if (A == "--fresh-every" && NEXT) {
+            const auto V = ARGS[++i];
+            std::from_chars(V.data(), V.data() + V.size(), opt.freshEvery);
+        } else if (A == "--budget-us" && NEXT) {
+            const auto V = ARGS[++i];
+            std::from_chars(V.data(), V.data() + V.size(), opt.budgetUs);
         } else if (A == "--viewer" && NEXT)
             opt.viewer = ARGS[++i];
         else if (A == "--tag" && NEXT)
@@ -617,8 +626,12 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    // weave N frames at 60 Hz pacing, one in flight
+    // weave N frames at 60 Hz pacing, one in flight. Like the compositor: a frame is either a fresh
+    // input (its pack's fence) or a re-weave of the unchanged input (WEAVE_INPUT_UNCHANGED, with a
+    // fence for the output slot's earlier read). Only the first is fresh unless --fresh-every.
     std::vector<double> rtt, gpu, cpu, horizon;
+    std::vector<double> rttFresh, rttReweave, gpuFresh, gpuReweave;
+    int                 inBudget = 0;
     int                 failures = 0, fenceMissing = 0, mixedTracking = 0;
     size_t              lastOut    = 0;
     bool                lensOnSent = false, lensOffSent = false;
@@ -638,10 +651,14 @@ int main(int argc, char** argv) {
         }
 
         const size_t OI = f % outputs.size();
-        SWeave       w{.frameId = sc<uint64_t>(f + 1), .inputId = input.id, .outputId = outputs[OI].id, .targetPresentNs = monotonicNs() + 16'666'667ULL};
-        // first frame: wait for the CPU upload's GPU blit (radeonsi maps tiled buffers via a blit)
-        if (f == 0)
-            w.acquireFence = exportSyncFile(input.fd.get(), DMA_BUF_SYNC_READ);
+        const bool   FRESH = f == 0 || (opt.freshEvery > 0 && f % opt.freshEvery == 0);
+        // same-frame presentation: the woven frame is on the panel at the next vblank
+        SWeave w{.frameId = sc<uint64_t>(f + 1), .inputId = input.id, .outputId = outputs[OI].id, .targetPresentNs = monotonicNs() + 16'666'667ULL};
+        if (!FRESH && s.status.protocol >= 2)
+            w.flags = WEAVE_INPUT_UNCHANGED;
+        // the input's implicit fences: on the first frame the CPU upload's GPU blit (radeonsi maps
+        // tiled buffers via a blit), later an already-signalled fence, as the compositor's would be
+        w.acquireFence = exportSyncFile(input.fd.get(), DMA_BUF_SYNC_READ);
         const auto T0 = Clock::now();
         if (!s.send(w))
             return 2;
@@ -665,9 +682,14 @@ int main(int argc, char** argv) {
             }
         } else
             ++fenceMissing;
-        const auto T2 = Clock::now();
-        rtt.push_back(std::chrono::duration<double, std::micro>(T1 - T0).count());
-        gpu.push_back(std::chrono::duration<double, std::micro>(T2 - T0).count());
+        const auto   T2     = Clock::now();
+        const double RTTUS  = std::chrono::duration<double, std::micro>(T1 - T0).count();
+        const double DONEUS = std::chrono::duration<double, std::micro>(T2 - T0).count();
+        rtt.push_back(RTTUS);
+        gpu.push_back(DONEUS);
+        (FRESH ? rttFresh : rttReweave).push_back(RTTUS);
+        (FRESH ? gpuFresh : gpuReweave).push_back(DONEUS);
+        inBudget += RTTUS <= opt.budgetUs;
         cpu.push_back(done.cpuUs);
         horizon.push_back(done.horizonUs);
         if (done.tracking != TRACKING_SIMULATED)
@@ -708,6 +730,7 @@ int main(int argc, char** argv) {
     }
 
     const auto  R = percentiles(rtt), GP = percentiles(gpu), C = percentiles(cpu), H = percentiles(horizon);
+    const auto  RF = percentiles(rttFresh), RR = percentiles(rttReweave), GF = percentiles(gpuFresh), GR = percentiles(gpuReweave);
     std::string report;
     report += std::format("config: input {}x{} mod {:#018x}, output {}x{} mod {:#018x}, viewer {}, frames {}\n", INW, INH, input.modifier, OUTW, OUTH, outputs[0].modifier,
                           opt.tracked ? "tracked" : opt.viewer, opt.frames);
@@ -718,6 +741,12 @@ int main(int argc, char** argv) {
     report += std::format("send->WEAVE_DONE us p50 {:.0f} p95 {:.0f} max {:.0f}\n", R.p50, R.p95, R.max);
     report += std::format("send->release-fence us p50 {:.0f} p95 {:.0f} max {:.0f}\n", GP.p50, GP.p95, GP.max);
     report += std::format("helper cpu us p50 {:.0f} p95 {:.0f} max {:.0f}; weaver latency (horizon) us p50 {:.0f}\n", C.p50, C.p95, C.max, H.p50);
+    report += std::format("protocol revision {}; fresh frames {}: WEAVE_DONE us p50 {:.0f} p95 {:.0f}, release p50 {:.0f} p95 {:.0f}\n", s.status.protocol, rttFresh.size(), RF.p50,
+                          RF.p95, GF.p50, GF.p95);
+    report += std::format("re-weaves {}: WEAVE_DONE us p50 {:.0f} p95 {:.0f} max {:.0f}, release p50 {:.0f} p95 {:.0f} max {:.0f}\n", rttReweave.size(), RR.p50, RR.p95, RR.max,
+                          GR.p50, GR.p95, GR.max);
+    report += std::format("same-frame budget {} us: {}/{} answers in time ({:.1f}%)\n", opt.budgetUs, inBudget, rtt.size(),
+                          rtt.empty() ? 0.0 : 100.0 * inBudget / sc<double>(rtt.size()));
     report += std::format("test block {}x{} at ({},{}): red-only {:.1f}% blue-only {:.1f}% both {:.1f}% dark {:.1f}% other {:.1f}%; mean R {:.1f} G {:.1f} B {:.1f} -> {}\n", BW,
                           BH, BX, BY, RED_ONLY, ST.n ? 100.0 * ST.blueOnly / ST.n : 0, ST.n ? 100.0 * ST.both / ST.n : 0, ST.n ? 100.0 * ST.dark / ST.n : 0,
                           ST.n ? 100.0 * ST.other / ST.n : 0, ST.meanR, ST.meanG, ST.meanB, WOVEN_OK ? "WOVEN (both views present)" : "NOT WOVEN (looks like one view)");
