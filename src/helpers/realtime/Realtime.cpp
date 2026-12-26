@@ -332,9 +332,9 @@ static double threadCpuMs() {
 static constexpr std::chrono::milliseconds AWAKE_RETRY{25};
 // rtkit allows a user 25 requests in 20 s, all of their programs together: a denied nice level is
 // worth asking for again, for a compositor that would otherwise stay at nice 0
-static constexpr std::chrono::seconds      NICE_RETRY{30};
-static constexpr int                       MAX_NICE_RETRIES = 5;
-static constexpr std::string_view          GRANT_HINT =
+static constexpr std::chrono::seconds NICE_RETRY{30};
+static constexpr int                  MAX_NICE_RETRIES = 5;
+static constexpr std::string_view     GRANT_HINT =
     "To allow realtime safely: no hard RLIMIT_RTTIME, and a limits.d line such as \"<user> - rtprio 20\", then reboot (docs/openxr/14-realtime-scheduling.md §4)";
 
 CScheduler::CScheduler() : m_eventFd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
