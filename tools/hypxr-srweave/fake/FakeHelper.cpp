@@ -16,7 +16,13 @@
 //                             image that a capture test must never see in a 2D capture) |
 //                             slow=MS (answers every WEAVE MS ms late: a helper that misses the frame) |
 //                             rev2 (a helper from before SET_ACT / ACT_STATE; a SET_ACT makes it exit) |
-//                             noact (the runtime refuses the anti-crosstalk coefficients)
+//                             noact (the runtime refuses the anti-crosstalk coefficients) |
+//                             fail-input=W (refuses weave inputs W pixels wide) |
+//                             slow-import=MS (answers every import MS ms late)
+//
+// It keeps the ids it was given, and exits (a loss the compositor counts) on a WEAVE that names a
+// buffer it does not hold, or when it holds more than MAX_LIVE_BUFFERS: a release sent too early, or
+// never.
 //
 // Anti-crosstalk: the real helper's CActControl over a pretend runtime whose own values are dynamic,
 // 0.025 and 0.01, and which reloads its configuration (dropping any coefficient set) every 30 weaves.
@@ -38,6 +44,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <optional>
 #include <print>
 #include <string>
@@ -93,6 +100,9 @@ static bool paintPattern(const SImportBuffer& m) {
     munmap(map, LEN);
     return true;
 }
+
+// three outputs, the inputs in use, a set being imported and a replaced set not released yet
+static constexpr size_t MAX_LIVE_BUFFERS = 12;
 
 class CFakeActRuntime : public IActBackend {
   public:
@@ -156,6 +166,8 @@ int main(int argc, char** argv) {
     const auto MODE      = envOr("HYPXR_SRWEAVE_FAKE_MODE", "ok");
     const int  EXITAFTER = MODE.starts_with("exit-after=") ? toInt(MODE.substr(11), 0) : -1;
     const int  SLOWMS    = MODE.starts_with("slow=") ? toInt(MODE.substr(5), 0) : 0;
+    const int  FAILINPUT = MODE.starts_with("fail-input=") ? toInt(MODE.substr(11), 0) : 0;
+    const int  IMPORTMS  = MODE.starts_with("slow-import=") ? toInt(MODE.substr(12), 0) : 0;
 
     std::println(stderr, "fake helper: pid {} panel {}x{} mode {} allow-lens {}", getpid(), W, H, MODE, allowLens);
 
@@ -189,6 +201,8 @@ int main(int argc, char** argv) {
         (void)Transport::send(fd, ST, ++seq);
     };
 
+    std::map<uint32_t, uint16_t> live; // buffer id -> role
+
     int      weaves = 0, reweaves = 0, badReweaves = 0;
     uint32_t lastInput = 0;
     while (true) {
@@ -219,11 +233,19 @@ int main(int argc, char** argv) {
                     std::println(stderr, "fake helper: SET_ACT mask {:#x} mode {} static {} dynamic {}", m.mask, m.mode, m.staticFactor, m.dynamicFactor);
                     act.request(m);
                 } else if constexpr (std::is_same_v<T, SImportBuffer>) {
-                    bool OK = MODE != "fail-import";
+                    bool OK = MODE != "fail-import" && (m.role != ROLE_INPUT || FAILINPUT == 0 || static_cast<int>(m.width) != FAILINPUT);
+                    if (IMPORTMS > 0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(IMPORTMS));
                     if (OK && MODE == "pattern" && m.role == ROLE_OUTPUT) {
                         OK = paintPattern(m);
                         std::println(stderr, "fake helper: output {} ({}x{}, modifier {:#x}) {}", m.bufferId, m.width, m.height, m.modifier,
                                      OK ? "painted with the woven pattern" : "refused: pattern mode paints LINEAR XRGB8888 only");
+                    }
+                    if (OK)
+                        live.emplace(m.bufferId, m.role);
+                    if (live.size() > MAX_LIVE_BUFFERS) {
+                        std::println(stderr, "fake helper: [sr error] {} buffers held, exiting", live.size());
+                        std::_Exit(5);
                     }
                     (void)Transport::send(fd,
                                           SImportResult{
@@ -232,7 +254,14 @@ int main(int argc, char** argv) {
                                               .message  = OK ? "" : "fake: refused",
                                           },
                                           ++seq);
+                } else if constexpr (std::is_same_v<T, SReleaseBuffer>) {
+                    live.erase(m.bufferId);
                 } else if constexpr (std::is_same_v<T, SWeave>) {
+                    if (const auto IN = live.find(m.inputId), OUT = live.find(m.outputId);
+                        IN == live.end() || IN->second != ROLE_INPUT || OUT == live.end() || OUT->second != ROLE_OUTPUT) {
+                        std::println(stderr, "fake helper: [sr error] WEAVE {} names a buffer it does not hold (input {}, output {}), exiting", m.frameId, m.inputId, m.outputId);
+                        std::_Exit(5);
+                    }
                     if (MODE == "stall")
                         return;
                     const auto NOWNS  = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());

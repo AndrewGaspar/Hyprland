@@ -2798,3 +2798,167 @@ TEST_CASE(stereoSrAntiCrosstalk) {
         Tests::killAllWindows();
     }
 }
+
+// stereoSrViewScaleLive — stereo_sr:view_scale under a running helper (docs/openxr/13-stereo-sr.md
+// §5.9). The fake helper exits, which shows as a loss, when a WEAVE names a buffer it does not hold or
+// when it holds more than one spare set of inputs, so an unchanged PID and loss count also mean that
+// nothing was released too early or leaked.
+TEST_CASE(stereoSrViewScaleLive) {
+    constexpr const char* SR_MON = "HYPRTEST-SR";
+    const std::string     FAKE   = binaryDir + "/../tools/hypxr-srweave/hypxr-srweave-fake";
+    if (access(FAKE.c_str(), X_OK) != 0) {
+        NLog::log("{}{} not built: skipping the stereo:sr view_scale case", Colors::YELLOW, FAKE);
+        return;
+    }
+
+    // panes on the fake's 1920x1080 panel
+    const std::string HALF = "960x540", MID = "1440x810", FULL = "1920x1080";
+
+    const auto        field  = [&](const char* key) { return monitorField(SR_MON, key); };
+    const auto        srWait = [&](const char* key, const std::string& want, int seconds = 5) {
+        for (int i = 0; i < seconds * 50; ++i) {
+            if (field(key) == want)
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        NLog::log("{}{} stayed '{}' (wanted '{}')", Colors::YELLOW, key, field(key), want);
+        return false;
+    };
+    const auto num = [&](const char* key) -> long long {
+        try {
+            return std::stoll(field(key));
+        } catch (...) { return -1; }
+    };
+    const auto scale = [](double v) { return getFromSocket(std::format("/eval hl.config({{ stereo_sr = {{ view_scale = {} }} }})", v)); };
+    const auto setup = [&](const char* mode) {
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        waitForMonitorPresent(SR_MON, false);
+        if (scale(0) != "ok" || getFromSocket(std::format("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', '{}')", mode)) != "ok" || declareMonitor(SR_MON, CONTROL_MODE, "sr") != "ok" ||
+            getFromSocket(std::format("/output create headless {}", SR_MON)) != "ok")
+            return false;
+        return waitForMonitorPresent(SR_MON, true) && srWait("srHelper", "ready", 8);
+    };
+    const auto openStereo = [&](SWindowClient& client, int before) {
+        if (!client.waitForWindow(before) || !srWait("srWeaving", "true", 8))
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the scene is still from here on
+        return true;
+    };
+    // still the same helper, 3D throughout, and the still scene is back to re-weaves
+    const auto undisturbed = [&](const std::string& pid) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const auto WOVEN = num("srFramesWoven"), REWEAVES = num("srReweaves");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        const auto DWOVEN = num("srFramesWoven") - WOVEN, DREWEAVES = num("srReweaves") - REWEAVES;
+        NLog::log("{}stereo:sr pane {}: {} woven, {} re-weaves in 1 s", Colors::YELLOW, field("srPane"), DWOVEN, DREWEAVES);
+        return DWOVEN >= 20 && DREWEAVES * 2 >= DWOVEN && field("srHelperPid") == pid && field("srLosses") == "0" && field("srLensRequested") == "true" && field("srLens") == "on";
+    };
+
+    OK(getFromSocket(std::format("/eval hl.config({{ stereo_sr = {{ helper = '{}', lens_on_delay_ms = 100, lens_off_delay_ms = 800 }} }})", FAKE)));
+    CScopeGuard guard = {[&]() {
+        Tests::killAllWindows();
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        getFromSocket("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', 'ok')");
+        getFromSocket("/dismissnotify");
+        getFromSocket("/eval hl.config({ stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, view_scale = 0 } })");
+    }};
+    OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
+
+    // a revision-2 helper has every message this needs
+    for (const auto* MODE : {"ok", "rev2"}) {
+        ASSERT(setup(MODE), true);
+        getFromSocket("/dismissnotify");
+        const auto PID = field("srHelperPid");
+        EXPECT(field("srPane"), HALF);
+
+        // in 2D, on an idle output
+        OK(scale(0.75));
+        EXPECT(srWait("srPane", MID), true);
+        OK(scale(0));
+        EXPECT(srWait("srPane", HALF), true);
+
+        OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+        const int     BEFORE = Tests::windowCount();
+        SWindowClient client;
+        ASSERT(openStereo(client, BEFORE), true);
+        const auto COMPOSITES   = [&]() { return num("srFramesWoven") - num("srReweaves"); };
+        const auto BEFORESWITCH = COMPOSITES();
+        OK(scale(1));
+        EXPECT(srWait("srPane", FULL), true);
+        EXPECT(undisturbed(PID), true);
+        // the new inputs were filled by a composite, although nothing on screen changed
+        EXPECT(COMPOSITES() > BEFORESWITCH, true);
+        OK(scale(1)); // the same value again, as a reload sets it
+        EXPECT(field("srPane"), FULL);
+        OK(scale(0));
+        EXPECT(srWait("srPane", HALF), true);
+        EXPECT(undisturbed(PID), true);
+
+        // many in a row, faster than they can all be built; the last one wins
+        const auto WOVEN = num("srFramesWoven");
+        const auto START = std::chrono::steady_clock::now();
+        for (int i = 0; i < 40; ++i) {
+            OK(scale(i % 2 ? 1 : 0.5 + i * 0.01));
+            std::this_thread::sleep_for(std::chrono::milliseconds(i % 4 * 10));
+        }
+        OK(scale(0.75));
+        EXPECT(srWait("srPane", MID), true);
+        const auto MS = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - START).count();
+        NLog::log("{}stereo:sr 41 size changes: {} woven frames in {} ms", Colors::YELLOW, num("srFramesWoven") - WOVEN, MS);
+        EXPECT((num("srFramesWoven") - WOVEN) * 1000 >= MS * 20, true);
+        EXPECT(undisturbed(PID), true);
+        Tests::killAllWindows();
+    }
+
+    // a change while an earlier set is still being imported
+    {
+        ASSERT(setup("slow-import=80"), true);
+        const auto PID = field("srHelperPid");
+        OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+        const int     BEFORE = Tests::windowCount();
+        SWindowClient client;
+        ASSERT(openStereo(client, BEFORE), true);
+        OK(scale(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        EXPECT(field("srPane"), HALF);
+        OK(scale(0.75));
+        EXPECT(srWait("srPane", MID), true);
+        EXPECT(undisturbed(PID), true);
+        OK(scale(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        OK(scale(0.75));
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        EXPECT(field("srPane"), MID);
+        EXPECT(undisturbed(PID), true);
+        Tests::killAllWindows();
+    }
+
+    // a size the helper cannot import: the previous one stays, also for the helper that comes after a crash
+    {
+        ASSERT(setup("fail-input=3840"), true);
+        const auto PID = field("srHelperPid");
+        OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+        const int     BEFORE = Tests::windowCount();
+        SWindowClient client;
+        ASSERT(openStereo(client, BEFORE), true);
+        OK(scale(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        EXPECT(field("srPane"), HALF);
+        EXPECT(undisturbed(PID), true);
+        OK(scale(0.75));
+        EXPECT(srWait("srPane", MID), true);
+        OK(scale(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        EXPECT(field("srPane"), MID);
+        EXPECT(undisturbed(PID), true);
+
+        std::error_code ec;
+        ASSERT(std::filesystem::read_symlink("/proc/" + PID + "/exe", ec).string(), std::filesystem::canonical(FAKE).string());
+        ::kill(std::stoi(PID), SIGKILL);
+        EXPECT(srWait("srLosses", "1"), true);
+        EXPECT(srWait("srHelper", "ready", 8) && srWait("srWeaving", "true", 8), true);
+        EXPECT(field("srPane"), MID);
+        EXPECT(field("srHelperPid") != PID, true);
+        Tests::killAllWindows();
+    }
+}
