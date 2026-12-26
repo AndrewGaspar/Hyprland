@@ -617,6 +617,10 @@ std::vector<SP<IValue>> Values::getConfigValues() {
         MS<Int>("misc:lockdead_screen_delay", "the delay in ms after the lockdead screen appears.", 1000, {.min = 0, .max = 5000}),
         MS<Bool>("misc:enable_anr_dialog", "whether to enable the ANR (app not responding) dialog when your apps hang", true),
         MS<Int>("misc:anr_missed_pings", "number of missed pings before showing the ANR dialog", 5, {.min = 1, .max = 20}),
+        MS<Int>("misc:realtime_scheduling",
+                "scheduling for the compositor's main thread, the OpenXR frame thread and the stereo:sr weave helper: 0 leaves it alone, 1 raises them to nice -15, 2 "
+                "makes them realtime (SCHED_FIFO with RLIMIT_RTPRIO, else SCHED_RR via rtkit), falling back to nice -15",
+                2, {.min = 0, .max = 2, .map = OptionMap{{"off", 0}, {"nice", 1}, {"realtime", 2}}}),
         MS<Bool>("misc:screencopy_force_8b", "forces 8 bit screencopy", true),
         MS<Bool>("misc:disable_scale_notification", "disables notification popup when a monitor fails to set a suitable scale", false),
         MS<Bool>("misc:size_limits_tiled", "whether to apply minsize and maxsize rules to tiled windows", false),

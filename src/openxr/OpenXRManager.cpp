@@ -1,4 +1,5 @@
 #include "OpenXRManager.hpp"
+#include "../helpers/realtime/Realtime.hpp"
 #ifdef HAVE_OPENXR
 
 // Include contract (doc 01): platform macros before EGL/GLES, those before the OpenXR
@@ -1620,6 +1621,11 @@ void COpenXRManager::applyReferenceSpaceChange(const OpenXR::SXRPose& m) {
 }
 
 void COpenXRManager::frameThread() {
+    // Realtime scheduling (docs/openxr/14-realtime-scheduling.md): announce this thread's tid; the
+    // main thread promotes it by tid on its next loop iteration. Atomics and raw syscalls only — no
+    // refcounts, no config reads — and withdrawn before the thread exits.
+    Realtime::CThreadAnnouncement rtAnnouncement("openxr frame", Realtime::PRIO_XR_FRAME);
+
     // The frame thread exclusively owns the EGL context while running. It snapshots the
     // layer set once per frame, blits each layer's latest presented buffer into its
     // swapchain, and submits one XrCompositionLayerQuad per layer (doc 01 loop / doc 02).

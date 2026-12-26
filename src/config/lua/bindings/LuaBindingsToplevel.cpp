@@ -275,9 +275,10 @@ static int hlVersion(lua_State* L) {
 // added, not one per option. Never remove one while the feature still exists.
 // Configs test it as `if hl.features and hl.features.<name> then ... end`.
 static constexpr std::array LUA_CONFIG_FEATURES = {
-    "stereo_sr",         // monitor `stereo = "sr"` + the stereo_sr:* options (docs/openxr/13-stereo-sr.md)
-    "stereo_sr_capture", // stereo_sr:capture, added after stereo_sr (docs/openxr/13-stereo-sr.md §13.6)
-    "stereo_sr_present", // stereo_sr:present_wait_us + stereo_sr:reweave, same-frame present (§13.7)
+    "stereo_sr",           // monitor `stereo = "sr"` + the stereo_sr:* options (docs/openxr/13-stereo-sr.md)
+    "stereo_sr_capture",   // stereo_sr:capture, added after stereo_sr (docs/openxr/13-stereo-sr.md §13.6)
+    "stereo_sr_present",   // stereo_sr:present_wait_us + stereo_sr:reweave, same-frame present (§13.7)
+    "realtime_scheduling", // misc:realtime_scheduling (docs/openxr/14-realtime-scheduling.md)
 };
 
 static int hlGetPlugins(lua_State* L) {

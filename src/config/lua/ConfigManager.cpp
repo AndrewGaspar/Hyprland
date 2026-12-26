@@ -1,6 +1,7 @@
 #include "ConfigManager.hpp"
 #include "LuaCaller.hpp"
 #include "../../desktop/view/window/WindowPresentation.hpp"
+#include "../../helpers/realtime/Realtime.hpp"
 #include "LuaBindings.hpp"
 #include "DefaultConfig.hpp"
 #include "Emergency.hpp"
@@ -608,6 +609,10 @@ void CConfigManager::init() {
 }
 
 void CConfigManager::reload() {
+    // a reload (Lua, plugin loads, rule rebuilds) is the main thread's longest CPU burst: run it at
+    // SCHED_OTHER rather than spend the realtime safety net's budget (docs/openxr/14-realtime-scheduling.md)
+    Realtime::CScopedNormalPolicy rtGuard("config reload");
+
     Event::bus()->m_events.config.preReload.emit();
 
     Hyprutils::Utils::CScopeGuard x([this] {

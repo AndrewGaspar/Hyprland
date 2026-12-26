@@ -14,6 +14,7 @@
 #include "config/shared/inotify/ConfigWatcher.hpp"
 #include "config/shared/monitor/MonitorRuleManager.hpp"
 #include "pointer/cursor/CursorManager.hpp"
+#include "managers/SchedulingManager.hpp"
 #include "managers/TokenManager.hpp"
 #include "pointer/PointerManager.hpp"
 #include "managers/SeatManager.hpp"
@@ -573,6 +574,8 @@ void CCompositor::cleanup() {
 
     writeWatchdogFd("end");
 
+    Scheduling::mgr()->stop();
+
     signal(SIGABRT, SIG_DFL);
     signal(SIGSEGV, SIG_DFL);
 
@@ -854,6 +857,10 @@ void CCompositor::startCompositor() {
         if (!writeWatchdogFd("vax"))
             LOG(Log::ERR, "startCompositor: failed to write to watchdogWriteFd {}: {}", m_watchdogWriteFd.get(), strerror(errno));
     }
+
+    // realtime scheduling for the main thread (docs/openxr/14-realtime-scheduling.md): after every
+    // startup burst, right before the loop runs
+    Scheduling::mgr()->start();
 
     // This blocks until we are done.
     LOG(Log::DEBUG, "Hyprland is ready, running the event loop!");
