@@ -35,6 +35,7 @@
 #include <fstream>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <thread>
 #include <vector>
@@ -61,6 +62,10 @@ struct SOptions {
     std::string viewer     = "0,0,700,63";
     std::string tag        = "";
     int         realtime   = -1; // --realtime for the helper; -1 = the helper's default
+    // --horizons-us: the prediction horizon of each weave, cycled (target = send time + horizon), as
+    // the compositor's VRR pacing varies it per frame (docs/openxr/13-stereo-sr.md §5.6). Empty = one
+    // refresh at 60 Hz for every weave, the fixed-refresh same-frame target.
+    std::vector<int64_t> horizonsUs;
 };
 
 // --- small RAII over the C libraries ---------------------------------------------------------
@@ -131,7 +136,7 @@ static bool parseSize(std::string_view s, uint32_t& w, uint32_t& h) {
 static void usage() {
     Log::line("usage: hypxr-srweave-selftest [--out DIR] [--render-node PATH] [--input WxH] [--frames N] [--fresh-every N] [--budget-us US] [--linear] [--tracked] [--viewer "
               "x,y,z,ipd] [--lens] [--tag NAME] "
-              "[--helper PATH] [--realtime 0|1|2] [--verbose]");
+              "[--helper PATH] [--realtime 0|1|2] [--horizons-us US,US,...] [--verbose]");
 }
 
 // --- the pattern ----------------------------------------------------------------------------
@@ -460,6 +465,16 @@ int main(int argc, char** argv) {
         else if (A == "--realtime" && NEXT) {
             const auto V = ARGS[++i];
             std::from_chars(V.data(), V.data() + V.size(), opt.realtime);
+        } else if (A == "--horizons-us" && NEXT) {
+            for (const auto PART : std::views::split(ARGS[++i], ',')) {
+                const std::string_view V{PART.begin(), PART.end()};
+                int64_t                us = 0;
+                if (std::from_chars(V.data(), V.data() + V.size(), us).ec != std::errc{} || us < 0) {
+                    usage();
+                    return 64;
+                }
+                opt.horizonsUs.push_back(us);
+            }
         } else {
             usage();
             return 64;
@@ -639,6 +654,9 @@ int main(int argc, char** argv) {
     // input (its pack's fence) or a re-weave of the unchanged input (WEAVE_INPUT_UNCHANGED, with a
     // fence for the output slot's earlier read). Only the first is fresh unless --fresh-every.
     std::vector<double> rtt, gpu, cpu, horizon;
+    // per requested horizon (--horizons-us): what the weaver reported using for that weave
+    std::map<int64_t, std::vector<double>> horizonByRequest;
+    int                                    horizonFollowed = 0, horizonChecked = 0;
     std::vector<double> rttFresh, rttReweave, gpuFresh, gpuReweave;
     int                 inBudget = 0;
     int                 failures = 0, fenceMissing = 0, mixedTracking = 0;
@@ -661,8 +679,13 @@ int main(int argc, char** argv) {
 
         const size_t OI = f % outputs.size();
         const bool   FRESH = f == 0 || (opt.freshEvery > 0 && f % opt.freshEvery == 0);
-        // same-frame presentation: the woven frame is on the panel at the next vblank
-        SWeave w{.frameId = sc<uint64_t>(f + 1), .inputId = input.id, .outputId = outputs[OI].id, .targetPresentNs = monotonicNs() + 16'666'667ULL};
+        // same-frame presentation: the woven frame is on the panel at the next vblank (or, with
+        // --horizons-us, as far ahead as this weave's horizon, as under VRR)
+        const int64_t REQUS = opt.horizonsUs.empty() ? 16'667 : opt.horizonsUs[f % opt.horizonsUs.size()];
+        SWeave        w{.frameId         = sc<uint64_t>(f + 1),
+                        .inputId         = input.id,
+                        .outputId        = outputs[OI].id,
+                        .targetPresentNs = monotonicNs() + (opt.horizonsUs.empty() ? 16'666'667ULL : sc<uint64_t>(REQUS) * 1000ULL)};
         if (!FRESH && s.status.protocol >= 2)
             w.flags = WEAVE_INPUT_UNCHANGED;
         // the input's implicit fences: on the first frame the CPU upload's GPU blit (radeonsi maps
@@ -701,6 +724,13 @@ int main(int argc, char** argv) {
         inBudget += RTTUS <= opt.budgetUs;
         cpu.push_back(done.cpuUs);
         horizon.push_back(done.horizonUs);
+        if (!opt.horizonsUs.empty()) {
+            // the helper sets target - (its) now right before the weave: the request less the
+            // time the WEAVE took to reach it, so a little under, never over
+            horizonByRequest[REQUS].push_back(done.horizonUs);
+            ++horizonChecked;
+            horizonFollowed += sc<int64_t>(done.horizonUs) <= REQUS && REQUS - sc<int64_t>(done.horizonUs) <= 1000;
+        }
         if (done.tracking != TRACKING_SIMULATED)
             ++mixedTracking;
         lastOut = OI;
@@ -772,6 +802,13 @@ int main(int argc, char** argv) {
                           RF.p95, GF.p50, GF.p95);
     report += std::format("re-weaves {}: WEAVE_DONE us p50 {:.0f} p95 {:.0f} max {:.0f}, release p50 {:.0f} p95 {:.0f} max {:.0f}\n", rttReweave.size(), RR.p50, RR.p95, RR.max,
                           GR.p50, GR.p95, GR.max);
+    for (const auto& [REQ, GOT] : horizonByRequest) {
+        const auto P = percentiles(GOT);
+        report += std::format("per-weave horizon: requested {} us -> weaver used p50 {:.0f} min {:.0f} max {:.0f} us ({} weaves)\n", REQ, P.p50, *std::ranges::min_element(GOT),
+                              P.max, GOT.size());
+    }
+    if (horizonChecked > 0)
+        report += std::format("per-weave horizon followed (within 1 ms under the request): {}/{}\n", horizonFollowed, horizonChecked);
     report += std::format("same-frame budget {} us: {}/{} answers in time ({:.1f}%)\n", opt.budgetUs, inBudget, rtt.size(),
                           rtt.empty() ? 0.0 : 100.0 * inBudget / sc<double>(rtt.size()));
     report += std::format("test block {}x{} at ({},{}): red-only {:.1f}% blue-only {:.1f}% both {:.1f}% dark {:.1f}% other {:.1f}%; mean R {:.1f} G {:.1f} B {:.1f} -> {}\n", BW,
@@ -793,6 +830,7 @@ int main(int argc, char** argv) {
     std::ofstream(std::format("{}/report{}.txt", opt.outDir, SUFFIX)) << report;
     std::fwrite(report.data(), 1, report.size(), stdout);
 
-    const bool OK = failures == 0 && WOVEN_OK && HELPERHITS.empty() && !rtt.empty();
+    const bool HORIZONS_OK = horizonChecked == 0 || (s.status.caps & CAP_TARGET_TIME) || horizonFollowed == horizonChecked;
+    const bool OK          = failures == 0 && WOVEN_OK && HELPERHITS.empty() && !rtt.empty() && HORIZONS_OK;
     return OK ? 0 : 5;
 }

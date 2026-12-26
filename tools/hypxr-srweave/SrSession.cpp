@@ -303,6 +303,11 @@ void CSrSession::setTarget(uint64_t targetPresentNs) {
         srWeaverSetTargetTime(m_weaver, sc<uint64_t>(sc<int64_t>(targetPresentNs / 1000) + m_srMinusMonoUs));
         return;
     }
+    // Per weave, immediately before srWeaverWeave: the horizon is exactly this weave's target, which
+    // under VRR differs from frame to frame (docs/openxr/13-stereo-sr.md §5.6). srWeaverSetLatency
+    // turns the weaver's adaptive horizon (its own frame-interval estimate + one refresh) off, and
+    // nothing here ever calls srWeaverSetLatencyInFrames to turn it back on, so it cannot fight the
+    // compositor's prediction. A target already past predicts nothing (0).
     const uint64_t HORIZON_US = targetPresentNs > NOW ? (targetPresentNs - NOW) / 1000 : 0;
     srWeaverSetLatency(m_weaver, HORIZON_US);
 }
