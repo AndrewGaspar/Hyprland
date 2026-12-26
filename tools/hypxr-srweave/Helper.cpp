@@ -1,5 +1,6 @@
 #include "Helper.hpp"
 #include "Log.hpp"
+#include "Realtime.hpp"
 #include "Transport.hpp"
 
 #include <drm_fourcc.h>
@@ -99,7 +100,7 @@ void CHelper::startup() {
 
     Log::line(std::format("render node {} ({}:{}, {} driver, PCI {})", m_opts.renderNode.path, m_opts.renderNode.major, m_opts.renderNode.minor, m_opts.renderNode.driver,
                           m_opts.renderNode.pci));
-    if (auto err = m_vk.init(m_opts.renderNode); !err.empty()) {
+    if (auto err = m_vk.init(m_opts.renderNode, m_opts.realtime != Realtime::MODE_OFF); !err.empty()) {
         fail(REASON_VULKAN, err);
         return;
     }
@@ -110,6 +111,7 @@ void CHelper::startup() {
         m_status.caps |= CAP_SYNC_FD_EXPORT;
     Log::line(std::format("Vulkan: {} ({}), sync_file import {} export {}", m_vk.m_deviceName, m_vk.m_driverName, m_vk.m_syncFdImport ? "yes" : "no",
                           m_vk.m_syncFdExport ? "yes" : "no"));
+    Log::line(std::format("GPU queue priority: {}", m_vk.m_queuePriority));
     if (auto err = createFrames(); !err.empty()) {
         fail(REASON_VULKAN, err);
         return;
@@ -167,6 +169,8 @@ void CHelper::tryBecomeReady() {
                           m_status.locBottom, m_status.recTexWidth, m_status.recTexHeight, m_status.viewScaleX, m_status.viewScaleY, m_status.runtimeVersion));
 
     if (!m_sr.m_weaver) {
+        // a one-off CPU burst (shaders, runtime setup): not on the realtime budget
+        Realtime::CScopedNormalPolicy rtGuard("weaver creation");
         if (auto err = m_sr.createWeaver(m_vk, m_status.caps); !err.empty()) {
             fail(REASON_WEAVER, err);
             return;
@@ -527,7 +531,16 @@ int CHelper::run() {
     sigprocmask(SIG_BLOCK, &mask, nullptr);
     m_signalFd = CFileDescriptor{signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK)};
 
-    startup();
+    // This thread is the weave thread: realtime from here on (docs/openxr/13-stereo-sr.md §15).
+    // The one-off device/runtime bring-up below runs at SCHED_OTHER rather than on that budget.
+    auto& rt = Realtime::scheduler();
+    rt->setLogSink([](Realtime::eLogLevel, std::string_view text) { Log::line(text); });
+    rt->setMode(m_opts.realtime);
+    rt->addCurrentThread("sr weave", Realtime::PRIO_SR_WEAVE);
+    {
+        Realtime::CScopedNormalPolicy rtGuard("helper startup");
+        startup();
+    }
 
     while (!m_quit) {
         std::array<pollfd, 3> fds = {
@@ -540,6 +553,9 @@ int CHelper::run() {
             const auto LEFT = std::chrono::duration_cast<std::chrono::milliseconds>(*m_lensCheckAt - std::chrono::steady_clock::now()).count();
             TIMEOUT         = std::max<int>(0, TIMEOUT < 0 ? sc<int>(LEFT) : std::min<int>(TIMEOUT, sc<int>(LEFT)));
         }
+        // SIGXCPU demotions and their backoff re-promotions (signals interrupt poll)
+        if (const int RT = rt->service(); RT >= 0)
+            TIMEOUT = TIMEOUT < 0 ? RT : std::min(TIMEOUT, RT);
         const int N = poll(fds.data(), fds[2].fd >= 0 ? 3 : 2, TIMEOUT);
         if (N < 0 && errno != EINTR) {
             Log::line(std::format("poll: {}", std::strerror(errno)));
