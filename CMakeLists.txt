@@ -775,6 +775,9 @@ if(WITH_SRWEAVE)
   add_subdirectory(tools/hypxr-srweave)
 endif()
 
+# realtime-scheduling safety-net check (docs/openxr/14-realtime-scheduling.md); not installed
+add_subdirectory(tools/hypxr-rtcheck)
+
 if(NO_HYPRPM)
   message(STATUS "hyprpm is disabled")
 else()
