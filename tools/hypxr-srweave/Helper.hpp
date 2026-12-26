@@ -81,6 +81,8 @@ namespace SrWeave {
         int32_t                                                             m_originX     = 0;
         int32_t                                                             m_originY     = 0;
         uint64_t                                                            m_weaves      = 0;
+        uint64_t                                                            m_reweaves    = 0;
+        uint32_t                                                            m_lastInputId = 0;
         std::chrono::steady_clock::time_point                               m_waitStart;
         bool                                                                m_waitHinted = false;
         std::optional<std::chrono::steady_clock::time_point>                m_lensCheckAt;

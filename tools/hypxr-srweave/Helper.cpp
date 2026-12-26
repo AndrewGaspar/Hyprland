@@ -254,13 +254,15 @@ void CHelper::sendFormats() {
 
 void CHelper::onHello(const SHello& msg) {
     Log::line(std::format("HELLO from '{}' (protocol {}..{})", msg.clientName, msg.protoMin, msg.protoMax));
-    if (VERSION < msg.protoMin || VERSION > msg.protoMax) {
+    const auto REV = negotiateRevision(msg.protoMin, msg.protoMax);
+    if (REV == 0) {
         m_helloSeen = true;
-        fail(REASON_VERSION_MISMATCH, std::format("client speaks protocol {}..{}, this helper speaks {}", msg.protoMin, msg.protoMax, VERSION));
+        fail(REASON_VERSION_MISMATCH, std::format("client speaks protocol {}..{}, this helper speaks {}..{}", msg.protoMin, msg.protoMax, MIN_REVISION, REVISION));
         m_quit = true;
         return;
     }
-    m_helloSeen = true;
+    m_helloSeen       = true;
+    m_status.protocol = REV;
     sendStatus();
     if (m_status.state == STATE_FAILED) {
         m_quit = true;
@@ -435,6 +437,16 @@ void CHelper::onWeave(SWeave& msg) {
     else
         done.status = weave(msg, *IN->second, *OUT->second, done);
 
+    // revision 2: a re-weave of the previous input for the eyes' new position. The weave itself is
+    // the same; the flag is the client's statement that nothing was rendered, kept for the counts
+    // and checked against the input this helper last wove
+    if (msg.flags & WEAVE_INPUT_UNCHANGED) {
+        ++m_reweaves;
+        if (msg.inputId != m_lastInputId && m_opts.verbose)
+            Log::line(std::format("WEAVE {}: input {} marked unchanged, but the last weave read input {}", msg.frameId, msg.inputId, m_lastInputId));
+    }
+    m_lastInputId = msg.inputId;
+
     done.cpuUs     = sc<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - T0).count());
     done.horizonUs = m_sr.horizonUs();
     done.tracking  = m_sr.trackingState();
@@ -578,6 +590,6 @@ int CHelper::run() {
         }
     }
 
-    Log::line(std::format("exiting after {} weaves (code {})", m_weaves, m_exitCode));
+    Log::line(std::format("exiting after {} weaves, {} of them re-weaves of an unchanged input (code {})", m_weaves, m_reweaves, m_exitCode));
     return m_exitCode;
 }
