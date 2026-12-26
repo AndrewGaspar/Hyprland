@@ -940,8 +940,11 @@ void CWeaveController::updateGates() {
     const auto NEXT = m_state.gates(NOW);
     const auto MON  = m_monitor.lock();
 
-    if (const auto AT = m_state.nextGateChangeAtMs(NOW); AT && m_gateTimer)
+    // re-armed only when the deadline moves: this runs every frame
+    if (const auto AT = m_state.nextGateChangeAtMs(NOW); AT && *AT != m_gateTimerAt && m_gateTimer) {
+        m_gateTimerAt = *AT;
         m_gateTimer->updateTimeout(std::chrono::milliseconds(std::max<int64_t>(1, *AT - NOW)));
+    }
 
     if (NEXT == m_gates || !MON)
         return;

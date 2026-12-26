@@ -169,6 +169,7 @@ namespace SrWeave {
         std::string                    m_stderrPartial;
         SP<CEventLoopTimer>            m_spawnTimer;
         SP<CEventLoopTimer>            m_gateTimer;
+        int64_t                        m_gateTimerAt = -1; // the deadline m_gateTimer is armed for
         SGateSet                       m_gates;
         CHyprSignalListener            m_dpmsListener;
         CHyprSignalListener            m_presentedListener;
