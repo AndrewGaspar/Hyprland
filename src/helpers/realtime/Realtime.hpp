@@ -151,6 +151,7 @@ namespace Realtime {
             eVia                                                rtVia     = VIA_NONE;
             eVia                                                niceVia   = VIA_NONE;
             int                                                 grantPrio = 0;
+            int                                                 niceRetries = 0; // since the nice level was last obtained, or the mode changed
             CRepromoteBackoff                                   backoff;
             std::optional<CRepromoteBackoff::Clock::time_point> retryAt;
             std::string                                         lastError;

@@ -330,6 +330,10 @@ static double threadCpuMs() {
 // ---- CScheduler ----
 
 static constexpr std::chrono::milliseconds AWAKE_RETRY{25};
+// rtkit allows a user 25 requests in 20 s, all of their programs together: a denied nice level is
+// worth asking for again, for a compositor that would otherwise stay at nice 0
+static constexpr std::chrono::seconds      NICE_RETRY{30};
+static constexpr int                       MAX_NICE_RETRIES = 5;
 static constexpr std::string_view          GRANT_HINT =
     "To allow realtime safely: no hard RLIMIT_RTTIME, and a limits.d line such as \"<user> - rtprio 20\", then reboot (docs/openxr/14-realtime-scheduling.md §4)";
 
@@ -380,6 +384,7 @@ void CScheduler::setMode(eMode mode) {
         syncSlot(i);
         m_threads[i].backoff.reset();
         m_threads[i].retryAt.reset();
+        m_threads[i].niceRetries = 0;
         const auto STATE = g_slots[i].state.load();
         if (STATE == SLOT_FREE || STATE == SLOT_CLAIMED || STATE == SLOT_GUARDED || STATE == SLOT_DEMOTED)
             continue; // a demoted one is service()'s, and promoted under the new mode from there
@@ -602,7 +607,16 @@ void CScheduler::promote(int slot) {
             s.state.compare_exchange_strong(expect, SLOT_ACTIVE);
         }
     }
-    t.lastError = rtErr.empty() ? niceErr : rtErr;
+    if (t.niceVia != VIA_NONE)
+        t.niceRetries = 0;
+    else if (t.rtVia == VIA_NONE && t.niceRetries < MAX_NICE_RETRIES) {
+        ++t.niceRetries;
+        t.retryAt       = CRepromoteBackoff::Clock::now() + NICE_RETRY;
+        t.afterDemotion = false;
+    }
+    t.lastError = rtErr;
+    if (!niceErr.empty())
+        t.lastError += std::format("{}nice: {}", rtErr.empty() ? "" : "; ", niceErr);
 
     // one line: what this thread obtained
     std::string line = std::format("realtime: {} (tid {}): {}", NAME, TID, describeLive(TID));
