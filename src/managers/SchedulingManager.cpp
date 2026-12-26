@@ -17,6 +17,10 @@ UP<CSchedulingManager>& Scheduling::mgr() {
     return p;
 }
 
+static void logRealtime(Realtime::eLogLevel level, std::string_view text) {
+    LOG(level == Realtime::LOG_WARN ? Log::WARN : Log::DEBUG, "{}", text);
+}
+
 static int onNotifyReadable(int fd, uint32_t mask, void* data) {
     Scheduling::mgr()->service();
     return 0;
@@ -37,7 +41,7 @@ void CSchedulingManager::start() {
     m_started = true;
 
     auto& sched = Realtime::scheduler();
-    sched->setLogSink([](Realtime::eLogLevel level, std::string_view text) { LOG(level == Realtime::LOG_WARN ? Log::WARN : Log::DEBUG, "{}", text); });
+    sched->setLogSink(logRealtime);
 
     m_source = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, sched->notifyFd(), WL_EVENT_READABLE, ::onNotifyReadable, nullptr);
     m_timer  = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer> self, void* data) { Scheduling::mgr()->service(); }, nullptr);

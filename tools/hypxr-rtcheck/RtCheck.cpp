@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -158,6 +159,29 @@ int main(int argc, char** argv) {
     say(std::format("new thread: policy {:#x}, nice {}", thread.policy, thread.nice));
     check(thread.policy == SCHED_OTHER && thread.nice == 0, "new thread is SCHED_OTHER nice 0");
 
+    // a thread that announces itself and is promoted by tid from this (servicing) thread, the way
+    // the compositor promotes its OpenXR frame thread
+    if (mode == Realtime::MODE_REALTIME && GOTRT) {
+        std::atomic<pid_t> otherTid{0};
+        std::atomic<bool>  release{false};
+        std::thread        other([&] {
+            Realtime::CThreadAnnouncement announce("rtcheck announced", prio + 1);
+            otherTid = sc<pid_t>(syscall(SYS_gettid));
+            while (!release) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+        while (!otherTid) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        sched.service();
+        check(Realtime::isRealtimeNow(otherTid), std::format("announced thread promoted by tid: {}", Realtime::describeLive(otherTid)));
+        release = true;
+        other.join();
+        sched.service();
+        check(sched.status().size() == 1, "the announcement was withdrawn when the thread ended");
+    }
+
     if (burst && mode == Realtime::MODE_REALTIME && GOTRT) {
         for (int round = 1; round <= 2; ++round) {
             double     ms      = 0;
@@ -182,8 +206,10 @@ int main(int argc, char** argv) {
         if (GOTRT)
             check(!Realtime::isRealtimeNow(TID), "CScopedNormalPolicy runs the section at SCHED_OTHER");
     }
+    // the re-promotion is deferred to the next service(), as at the end of a loop iteration
+    sched.service();
     if (GOTRT)
-        check(Realtime::isRealtimeNow(TID), "realtime again after the guarded section");
+        check(Realtime::isRealtimeNow(TID), "realtime again after the guarded section and the next service()");
 
     std::fputs(sched.describe("  ").c_str(), stderr);
     say(g_failures ? std::format("{} check(s) FAILED", g_failures) : "all checks passed");

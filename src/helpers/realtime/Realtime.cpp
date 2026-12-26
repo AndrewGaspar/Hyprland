@@ -348,7 +348,14 @@ void CScheduler::setMode(eMode mode) {
     }
 }
 
+bool CScheduler::onServiceThread() const {
+    const pid_t TID = m_serviceTid.load(std::memory_order_relaxed);
+    return TID != 0 && TID == currentTid();
+}
+
 int CScheduler::addCurrentThread(const char* name, int rtPrio) {
+    if (!m_serviceTid.load())
+        m_serviceTid = currentTid();
     const int SLOT = announceThread(name, rtPrio);
     if (SLOT < 0)
         return -1;
@@ -543,8 +550,10 @@ void CScheduler::promote(int slot) {
     else if (m_mode == MODE_REALTIME)
         line += std::format(" — realtime unavailable ({})", rtErr);
     line += t.niceVia != VIA_NONE ? std::format("; nice via {}", viaName(t.niceVia)) : std::format("; nice unavailable ({})", niceErr);
-    log(t.rtVia == VIA_NONE && m_mode == MODE_REALTIME ? LOG_WARN : LOG_INFO, line);
-    t.reported = true;
+    // logged when it changes (a re-promotion after a SCHED_OTHER section is routine and silent)
+    if (line != t.reported)
+        log(t.rtVia == VIA_NONE && m_mode == MODE_REALTIME ? LOG_WARN : LOG_INFO, line);
+    t.reported = line;
 }
 
 void CScheduler::handleDemotion(int slot, std::string_view why) {
@@ -554,6 +563,7 @@ void CScheduler::handleDemotion(int slot, std::string_view why) {
     t.rtVia          = VIA_NONE;
     const auto NOW   = CRepromoteBackoff::Clock::now();
     t.retryAt        = t.backoff.onDemotion(NOW);
+    t.afterDemotion  = true;
     uint8_t expect   = SLOT_DEMOTED;
     g_slots[slot].state.compare_exchange_strong(expect, SLOT_ACTIVE);
     if (t.retryAt)
@@ -567,6 +577,8 @@ void CScheduler::handleDemotion(int slot, std::string_view why) {
 }
 
 int CScheduler::service() {
+    if (!m_serviceTid.load())
+        m_serviceTid = currentTid();
     if (m_eventFd.isValid()) {
         uint64_t v = 0;
         while (read(m_eventFd.get(), &v, sizeof(v)) == sizeof(v)) {
@@ -612,7 +624,9 @@ int CScheduler::service() {
                 break;
             case SLOT_ACTIVE:
                 if (t.retryAt && NOW >= *t.retryAt) {
-                    log(LOG_INFO, std::format("realtime: {} (tid {}): re-promoting after a demotion", s.name.load(), s.tid.load()));
+                    if (t.afterDemotion)
+                        log(LOG_INFO, std::format("realtime: {} (tid {}): re-promoting after a demotion", s.name.load(), s.tid.load()));
+                    t.afterDemotion = false;
                     promote(i);
                 }
                 break;
@@ -635,12 +649,23 @@ bool CScheduler::beginNormalSection(int slot) {
     return true;
 }
 
-void CScheduler::endNormalSection(int slot, std::string_view what, double cpuMs, double wallMs) {
+void CScheduler::endNormalSection(int slot, bool demoted, std::string_view what, double cpuMs, double wallMs) {
+    const SSection SECTION{.what = std::string{what}, .cpuMs = cpuMs, .wallMs = wallMs};
+    m_lastSection = SECTION;
+    if (!m_longestSection || cpuMs > m_longestSection->cpuMs)
+        m_longestSection = SECTION;
+
     uint8_t expect = SLOT_GUARDED;
-    if (!g_slots[slot].state.compare_exchange_strong(expect, SLOT_ACTIVE))
+    if (!demoted || !g_slots[slot].state.compare_exchange_strong(expect, SLOT_ACTIVE)) {
+        log(LOG_INFO, std::format("realtime: {} ran {:.1f} ms CPU ({:.1f} ms wall); {} was not realtime", what, cpuMs, wallMs, g_slots[slot].name.load()));
         return;
-    log(LOG_INFO, std::format("realtime: {} ran {:.1f} ms CPU ({:.1f} ms wall) at SCHED_OTHER; re-promoting {}", what, cpuMs, wallMs, g_slots[slot].name.load()));
-    promote(slot);
+    }
+    log(LOG_INFO, std::format("realtime: {} ran {:.1f} ms CPU ({:.1f} ms wall) at SCHED_OTHER", what, cpuMs, wallMs));
+    // re-promote from the next service(), at the end of this loop iteration, not in the middle of it
+    auto& t         = m_threads[slot];
+    t.retryAt       = CRepromoteBackoff::Clock::now(); // the slot was realtime: no backoff was pending
+    t.afterDemotion = false;
+    poke();
 }
 
 std::vector<SThreadStatus> CScheduler::status() const {
@@ -681,27 +706,30 @@ std::string CScheduler::describe(std::string_view indent) const {
     }
     if (g_limitsSet.load())
         out += std::format("{}RLIMIT_RTTIME soft {} / hard {}, SIGXCPU {}\n", indent, formatUs(g_softUs.load()), formatUs(g_hardUs.load()), g_sigxcpu.load());
+    if (m_lastSection)
+        out += std::format("{}SCHED_OTHER sections: last {} {:.1f} ms CPU ({:.1f} ms wall); longest {} {:.1f} ms CPU ({:.1f} ms wall)\n", indent, m_lastSection->what,
+                           m_lastSection->cpuMs, m_lastSection->wallMs, m_longestSection->what, m_longestSection->cpuMs, m_longestSection->wallMs);
     return out;
 }
 
 // ---- CScopedNormalPolicy ----
 
 CScopedNormalPolicy::CScopedNormalPolicy(std::string_view what) : m_what(what) {
+    if (!scheduler()->onServiceThread())
+        return;
     const auto SLOT = scheduler()->slotOfCurrentThread();
     if (!SLOT)
         return;
-    m_slot = *SLOT;
-    if (!scheduler()->beginNormalSection(m_slot))
-        return;
-    m_active     = true;
+    m_slot       = *SLOT;
+    m_active     = scheduler()->beginNormalSection(m_slot);
     m_cpuStartMs = threadCpuMs();
     m_wallStart  = std::chrono::steady_clock::now();
 }
 
 CScopedNormalPolicy::~CScopedNormalPolicy() {
-    if (!m_active)
+    if (m_slot < 0)
         return;
     const double CPU  = threadCpuMs() - m_cpuStartMs;
     const double WALL = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_wallStart).count();
-    scheduler()->endNormalSection(m_slot, m_what, CPU, WALL);
+    scheduler()->endNormalSection(m_slot, m_active, m_what, CPU, WALL);
 }
