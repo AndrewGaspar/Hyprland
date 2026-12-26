@@ -154,6 +154,13 @@ static uint16_t typeOf(const T& m) {
         return m.type;
 }
 
+uint16_t SrWeave::Proto::negotiateRevision(uint16_t clientMin, uint16_t clientMax) {
+    const auto HIGH = std::min(clientMax, REVISION);
+    if (HIGH < std::max(clientMin, MIN_REVISION))
+        return 0;
+    return HIGH;
+}
+
 uint16_t SrWeave::Proto::messageType(const UMessage& msg) {
     return std::visit([](const auto& m) { return typeOf(m); }, msg);
 }

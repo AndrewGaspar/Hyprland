@@ -489,3 +489,43 @@ TEST(SrWeaveTransport, TooManyFdsAreRefusedAndClosed) {
     EXPECT_FALSE(got.error.empty());
     EXPECT_EQ(COUNTFDS(), BEFORE) << "fds from a refused packet must not leak";
 }
+
+TEST(SrWeaveProtocol, RevisionNegotiation) {
+    // this build speaks revisions 1..2 within wire major 1
+    EXPECT_EQ(VERSION, 1);
+    EXPECT_EQ(REVISION, 2);
+    const SHello DEFAULT;
+    EXPECT_EQ(DEFAULT.protoMin, 1);
+    EXPECT_EQ(DEFAULT.protoMax, REVISION);
+
+    EXPECT_EQ(negotiateRevision(1, 2), 2); // this compositor with this helper
+    EXPECT_EQ(negotiateRevision(1, 1), 1); // a revision-1 compositor: no re-weave flag
+    EXPECT_EQ(negotiateRevision(1, 7), 2); // a newer compositor: the highest both speak
+    EXPECT_EQ(negotiateRevision(2, 2), 2);
+    EXPECT_EQ(negotiateRevision(3, 7), 0); // nothing in common: refused
+    EXPECT_EQ(negotiateRevision(0, 0), 0);
+    EXPECT_EQ(negotiateRevision(2, 1), 0); // an empty range
+}
+
+TEST(SrWeaveProtocol, ReweaveFlagRoundTrips) {
+    // a re-weave carries its fence (the output slot's earlier GL read) and the unchanged-input flag
+    SWeave in{.frameId = 77, .inputId = 3, .outputId = 12, .flags = WEAVE_INPUT_UNCHANGED, .targetPresentNs = 5};
+    in.acquireFence = makeMemfd("fence");
+    auto enc        = encode(in, 0);
+    ASSERT_TRUE(enc.has_value());
+    auto dec = decode(enc->bytes, dupFds(*enc));
+    ASSERT_TRUE(dec.has_value()) << dec.error().what;
+    const auto& OUT = std::get<SWeave>(dec->msg);
+    EXPECT_EQ(OUT.flags, sc<uint32_t>(WEAVE_INPUT_UNCHANGED | WEAVE_HAS_ACQUIRE_FENCE));
+    EXPECT_EQ(OUT.inputId, 3u);
+    EXPECT_TRUE(OUT.acquireFence.isValid());
+
+    // the flag is not the fence flag: no fd is expected for it
+    in.acquireFence.reset();
+    enc = encode(in, 0);
+    ASSERT_TRUE(enc.has_value());
+    EXPECT_TRUE(enc->fds.empty());
+    dec = decode(enc->bytes, {});
+    ASSERT_TRUE(dec.has_value()) << dec.error().what;
+    EXPECT_EQ(std::get<SWeave>(dec->msg).flags, sc<uint32_t>(WEAVE_INPUT_UNCHANGED));
+}

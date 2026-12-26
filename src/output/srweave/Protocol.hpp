@@ -1,6 +1,6 @@
 #pragma once
 
-// hypxr-srweave wire protocol, version 1 (docs/openxr/13-stereo-sr.md §4).
+// hypxr-srweave wire protocol, version 1, revision 2 (docs/openxr/13-stereo-sr.md §4).
 //
 // The compositor and the out-of-process LeiaSR weave helper (tools/hypxr-srweave) talk over an
 // AF_UNIX SOCK_SEQPACKET socketpair: one message per packet, fds attached with SCM_RIGHTS. This
@@ -25,8 +25,13 @@
 namespace SrWeave::Proto {
     using Hyprutils::OS::CFileDescriptor;
 
-    inline constexpr uint32_t MAGIC         = 0x52535848; // "HXSR" read as little-endian bytes
-    inline constexpr uint16_t VERSION       = 1;
+    inline constexpr uint32_t MAGIC = 0x52535848; // "HXSR" read as little-endian bytes
+    // the wire major, in every header: a packet of another major is refused
+    inline constexpr uint16_t VERSION = 1;
+    // the feature revision within the major, negotiated once: HELLO offers a range, STATUS.protocol
+    // answers the one in use. Revision 2 added WEAVE_INPUT_UNCHANGED (docs §4, §5.3).
+    inline constexpr uint16_t REVISION      = 2;
+    inline constexpr uint16_t MIN_REVISION  = 1;
     inline constexpr size_t   HEADER_SIZE   = 16;
     inline constexpr size_t   MAX_PACKET    = 4096;
     inline constexpr size_t   MAX_FDS       = 4;
@@ -100,6 +105,9 @@ namespace SrWeave::Proto {
     enum eWeaveFlags : uint32_t {
         WEAVE_HAS_ACQUIRE_FENCE = (1 << 0), // derived by the encoder from SWeave::acquireFence
         WEAVE_LAYER_UNCHANGED   = (1 << 1),
+        // revision 2: the input's pixels are the ones it held at its previous WEAVE (the client
+        // has not written it since): a re-weave of an unchanged scene for the eyes' new position
+        WEAVE_INPUT_UNCHANGED = (1 << 2),
     };
 
     enum eWeaveDoneFlags : uint32_t {
@@ -136,8 +144,8 @@ namespace SrWeave::Proto {
     };
 
     struct SHello {
-        uint16_t    protoMin   = VERSION;
-        uint16_t    protoMax   = VERSION;
+        uint16_t    protoMin   = MIN_REVISION; // the revisions the client speaks
+        uint16_t    protoMax   = REVISION;
         uint32_t    flags      = 0;
         std::string clientName = "";
 
@@ -145,7 +153,7 @@ namespace SrWeave::Proto {
     };
 
     struct SStatus {
-        uint16_t                protocol       = VERSION;
+        uint16_t                protocol       = REVISION;       // the revision in use (negotiateRevision)
         uint16_t                state          = STATE_STARTING; // eHelperState
         uint16_t                reason         = REASON_NONE;    // eFailReason
         uint32_t                caps           = 0;              // eCaps
@@ -295,6 +303,10 @@ namespace SrWeave::Proto {
         uint32_t seq  = 0;
         UMessage msg;
     };
+
+    // the revision a helper speaking MIN_REVISION..REVISION uses with a client offering
+    // clientMin..clientMax: the highest both speak, or 0 when the ranges do not meet
+    uint16_t    negotiateRevision(uint16_t clientMin, uint16_t clientMax);
 
     uint16_t    messageType(const UMessage& msg);
     const char* messageName(uint16_t type);
