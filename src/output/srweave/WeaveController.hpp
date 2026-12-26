@@ -14,6 +14,7 @@
 #include "../../helpers/signal/Signal.hpp"
 
 #include <array>
+#include <deque>
 #include <optional>
 #include <string>
 #include <vector>
@@ -44,8 +45,12 @@ namespace SrWeave {
         // --- the frame (renderMonitor → CHyprOpenGLImpl::end) ---
 
         // `want3D`: stereo content is visible on this output and it may show it (DPMS on, session
-        // unlocked). Returns whether this frame packs both panes and weaves.
-        bool beginFrame(bool want3D);
+        // unlocked). `sceneChanged`: the output has damage this frame. Returns what this frame
+        // does: 2D, composite both panes and weave them, or (nothing changed) re-weave the last
+        // packed input for the eyes' new position without compositing anything.
+        eWeaveFrame beginFrame(bool want3D, bool sceneChanged);
+        // the first 2D frame after weaving (or after a loss while weaving): repaint in full
+        bool stoppedWeaving() const;
 
         struct SFrameSlots {
             SP<Aquamarine::IBuffer> input;
@@ -53,19 +58,33 @@ namespace SrWeave {
             size_t                  inputIdx    = 0;
             size_t                  outputIdx   = 0;
             int                     paneW = 0, paneH = 0;
+            bool                    reweave = false; // the input already holds the scene: pack nothing
         };
-        // the weave-input buffer to pack this frame's panes into, and the output the helper will
-        // weave it into; nullopt when this frame does not weave or every slot is busy
+        // the weave-input buffer to pack this frame's panes into (on a re-weave, the last packed
+        // one), and the output the helper will weave it into; nullopt when this frame does not
+        // weave or every slot is busy
         std::optional<SFrameSlots> acquireSlots();
-        // the newest woven output whose release fence has signalled, or null: present 2D
-        SP<Render::ITexture> presentableTexture();
-        // hand the packed input to the helper; `acquire` signals when the GL work that wrote it
-        // (and every earlier read of an output slot) is done
+        // hand the input to the helper; `acquire` signals when the GL work that wrote it (and every
+        // earlier read of an output slot) is done
         void submit(const SFrameSlots& slots, Hyprutils::OS::CFileDescriptor&& acquire);
+
+        struct SPresent {
+            SP<Render::ITexture>           texture;         // null: nothing woven to show, present 2D
+            Hyprutils::OS::CFileDescriptor waitFence;       // the GL draw of `texture` must wait on this (may be invalid)
+            bool                           current = false; // it is this frame's weave
+        };
+        // waits (at most stereo_sr:present_wait_us) for this frame's WEAVE_DONE, then picks the
+        // newest woven output: this frame's when it is in, else the previous one (one refresh
+        // behind, still a valid stereo image). `gpuWait`: the renderer can make its draw wait on
+        // a sync_file on the GPU; without it nothing is waited for and only finished weaves are
+        // shown (one refresh behind)
+        SPresent takePresent(bool gpuWait);
         // after the frame went out: drives the lens (ON only behind a woven frame, OFF only behind 2D)
-        void framePresented(bool woven);
-        // weaving, or a debounce running: keep full-damage frames coming every vblank
+        void framePresented(const SPresent& presented);
+        // weaving, or a debounce running: keep frames coming every vblank
         bool wantsContinuousFrames() const;
+        // the frame being rendered re-weaves (beginFrame's answer)
+        bool frameReweaves() const;
 
         // --- introspection (hyprctl monitors) ---
         std::string describe(bool json) const;
@@ -112,6 +131,9 @@ namespace SrWeave {
         void                           releaseRings(bool tellHelper);
         bool                           canWeave() const;
         void                           reapSlots();
+        bool                           haveReweaveSource() const;
+        void                           waitForWeave(uint64_t frameId, int64_t budgetUs);
+        uint64_t                       targetPresentNs(bool sameFrame) const;
 
         int64_t                        nowMs() const;
         std::string                    tag() const;
@@ -129,6 +151,9 @@ namespace SrWeave {
         std::string                    m_stderrPartial;
         SP<CEventLoopTimer>            m_spawnTimer;
         CHyprSignalListener            m_dpmsListener;
+        CHyprSignalListener            m_presentedListener;
+        int64_t                        m_lastPresentNs = 0;    // CLOCK_MONOTONIC, the output's last vblank
+        bool                           m_gpuWait       = true; // the renderer's last takePresent capability
         uint32_t                       m_seq           = 0;
         bool                           m_reportedSpawn = false;
         std::string                    m_lastLoss;
@@ -145,7 +170,22 @@ namespace SrWeave {
         bool                           m_ringsFailed  = false;
         bool                           m_forceLinear  = false;
         uint64_t                       m_frameCounter = 0;
-        bool                           m_frameWeaves  = false;
+        eWeaveFrame                    m_frameKind    = WEAVE_FRAME_NONE;
         bool                           m_modeWarned   = false;
+
+        // the input the last FULL frame packed: what a re-weave reads (it holds the current scene)
+        std::optional<size_t> m_lastInput;
+        // this frame's WEAVE (0 = none sent) and the send times of unanswered ones, oldest first
+        uint64_t                                 m_frameWeave        = 0;
+        uint64_t                                 m_lastAnswered      = 0;
+        int64_t                                  m_presentWaitBudget = 0;
+        std::deque<std::pair<uint64_t, int64_t>> m_sentUs;
+
+        struct SCounters {
+            uint64_t woven     = 0; // frames that showed a woven image
+            uint64_t sameFrame = 0; // ...of them, the weave of the frame itself
+            uint64_t reweaves  = 0; // frames that composited nothing: the last input re-woven (or, helper behind, the newest weave shown)
+            uint64_t lastRttUs = 0; // WEAVE -> WEAVE_DONE of the latest answer
+        } m_counters;
     };
 }

@@ -853,6 +853,11 @@ std::vector<SP<IValue>> Values::getConfigValues() {
         MS<Int>("stereo_sr:lens_off_delay_ms", "how long stereo content must be gone before a stereo:sr panel switches back to 2D", 1500, {.min = 0, .max = 60000}),
         MS<Float>("stereo_sr:view_scale", "per-eye resolution of the weave input as a fraction of the panel (0 = the runtime's recommendation, 1920x1080 per eye on a 4K panel)",
                   0.0, {.min = 0, .max = 1}),
+        MS<Int>("stereo_sr:present_wait_us",
+                "how long a weaving frame may wait for its own weave before it shows the previous one (0 = always show the previous weave, one refresh behind)", 4000,
+                {.min = 0, .max = 16000}),
+        MS<Bool>("stereo_sr:reweave", "on a frame where nothing changed, weave the last composite again for the new eye position instead of compositing both eyes again",
+                 true),
 
         /*
          * openxr:
