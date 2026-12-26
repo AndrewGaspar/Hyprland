@@ -1055,10 +1055,12 @@ void CWeaveController::scheduleNextFrame() {
 
     // VRR: damage brings content frames at once; the timer only covers a gap longer than the
     // minimum weave interval, measured from the start of the last frame. A frame arms it only
-    // when it is idle; a frame that comes before it fires moves the deadline, which the timer reads
-    // when it fires (onPacingTimer). One timer, so frames never stack.
-    if (!m_pacingTimer->armed())
-        m_pacingTimer->updateTimeout(std::chrono::microseconds(std::max<int64_t>(1, vrrReweaveWaitUs(nowUs(), m_lastFrameUs, vrrMinHz()))));
+    // when it is idle (or set later than this frame's deadline, after vrr_min_hz went up); a frame
+    // that comes before it fires moves the deadline, which the timer reads when it fires
+    // (onPacingTimer). One timer, so frames never stack.
+    const auto WAIT = std::max<int64_t>(1, vrrReweaveWaitUs(nowUs(), m_lastFrameUs, vrrMinHz()));
+    if (!m_pacingTimer->armed() || m_pacingTimer->leftUs() > sc<float>(WAIT))
+        m_pacingTimer->updateTimeout(std::chrono::microseconds(WAIT));
 }
 
 void CWeaveController::onPacingTimer() {
