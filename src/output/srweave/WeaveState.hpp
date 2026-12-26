@@ -17,7 +17,22 @@ namespace SrWeave {
         int64_t backoffMaxMs   = 30000; //
         int64_t stableResetMs  = 60000; // a helper READY this long forgives the earlier losses
         int64_t stallMs        = 1000;  // a WEAVE unanswered this long means the helper is wedged
+        // same-frame present (§5.3 as built): this many WEAVE_DONEs in a row later than the wait
+        // budget, and frames stop waiting (one refresh behind) until one arrives in time again
+        int lateStreakLimit = 3;
     };
+
+    // what one frame on a weaving output does (docs/openxr/13-stereo-sr.md §5.3)
+    enum eWeaveFrame : uint8_t {
+        WEAVE_FRAME_NONE = 0, // 2D: exactly a stereo:off frame
+        WEAVE_FRAME_FULL,     // both panes composited, packed into a fresh input, woven
+        WEAVE_FRAME_REWEAVE,  // nothing composited: the last packed input woven again for the eyes' new position
+    };
+
+    // `weaves`: CWeaveState::beginFrame's answer. `sceneChanged`: the output has damage (or a
+    // forced full frame) this frame. `haveSource`: the last packed input still holds the current
+    // scene and a woven frame exists to fall back on.
+    eWeaveFrame weaveFrameKind(bool weaves, bool reweaveEnabled, bool sceneChanged, bool haveSource);
 
     enum eHelperPhase : uint8_t {
         HELPER_STOPPED = 0, // never spawned
@@ -61,6 +76,10 @@ namespace SrWeave {
         // frame packs and weaves. Rising edges wait lensOnDelayMs, falling edges lensOffDelayMs;
         // a helper that is not READY or a ring that cannot weave drops to 2D without waiting.
         bool beginFrame(int64_t nowMs, bool want3D, bool canWeave);
+        // this frame does not weave, the previous one did: the scanout buffers hold woven pixels
+        // the damage ring knows nothing about, so the caller repaints in full until each of them
+        // has been redrawn
+        bool stoppedWeaving() const;
         // after the frame went out; `presentedWoven`: the image came from the helper. The lens
         // follows the picture, never leads it: ON only once a woven frame is on screen, OFF only
         // once a 2D frame is.
@@ -79,7 +98,18 @@ namespace SrWeave {
         bool   stalled(int64_t nowMs) const;
         size_t inFlight() const;
 
+        // --- same-frame present ---
+        // how long this frame may wait for its own WEAVE_DONE: `budgetUs` while the helper answers in
+        // time, 0 (present the newest finished weave, one refresh behind) after lateStreakLimit late
+        // answers in a row, until an answer arrives within the budget again
+        int64_t presentWaitUs(int64_t budgetUs) const;
+        // every WEAVE_DONE, with the time since its WEAVE was sent
+        void onWeaveAnswered(int64_t rttUs, int64_t budgetUs);
+        int  lateStreak() const;
+
       private:
+        bool                decideWeaving(int64_t nowMs, bool want3D, bool canWeave);
+
         SWeavePolicy        m_policy;
         eHelperPhase        m_phase       = HELPER_STOPPED;
         int                 m_losses      = 0;
@@ -87,6 +117,9 @@ namespace SrWeave {
         int64_t             m_nextSpawnAt = 0;
 
         bool                m_weaving     = false;
+        bool                m_lastAnswer  = false; // beginFrame's answer, kept across a loss
+        bool                m_wasWeaving  = false; // ...and the one before it
+        int                 m_lateStreak  = 0;
         bool                m_lensOn      = false;
         bool                m_haveWant    = false; // m_wantSince is valid
         int64_t             m_wantSince   = 0;

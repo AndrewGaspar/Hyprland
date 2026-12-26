@@ -250,3 +250,58 @@ TEST(SrWeaveCapture, OnlyThe2DPictureMayBeUpdatedByDamage) {
     EXPECT_TRUE(captureNeedsFullRefresh(CAPTURE_SBS));
     EXPECT_TRUE(captureNeedsFullRefresh(CAPTURE_WOVEN));
 }
+
+TEST(SrWeaveFrame, ReweaveOnlyAnUnchangedSceneWithASource) {
+    EXPECT_EQ(weaveFrameKind(false, true, false, true), WEAVE_FRAME_NONE);
+    EXPECT_EQ(weaveFrameKind(false, true, true, true), WEAVE_FRAME_NONE);
+    EXPECT_EQ(weaveFrameKind(true, true, false, true), WEAVE_FRAME_REWEAVE);
+    EXPECT_EQ(weaveFrameKind(true, true, true, true), WEAVE_FRAME_FULL);   // damage: composite
+    EXPECT_EQ(weaveFrameKind(true, true, false, false), WEAVE_FRAME_FULL); // nothing packed yet
+    EXPECT_EQ(weaveFrameKind(true, false, false, true), WEAVE_FRAME_FULL); // stereo_sr:reweave = false
+}
+
+TEST(SrWeaveState, StoppedWeavingIsOneFrameAndSurvivesALoss) {
+    auto s = readyState();
+    EXPECT_TRUE(frames(s, 0, 400, true));
+    EXPECT_FALSE(s.stoppedWeaving());
+    EXPECT_TRUE(s.beginFrame(1000, false, true)); // the 1500 ms off delay starts
+    EXPECT_FALSE(s.stoppedWeaving());
+    EXPECT_FALSE(s.beginFrame(2500, false, true));
+    EXPECT_TRUE(s.stoppedWeaving());
+    EXPECT_FALSE(s.beginFrame(2516, false, true));
+    EXPECT_FALSE(s.stoppedWeaving());
+
+    // a loss mid-weave: the first 2D frame after it still knows the buffers hold woven pixels
+    EXPECT_TRUE(frames(s, 3000, 3400, true));
+    s.onLost(3400);
+    EXPECT_FALSE(s.beginFrame(3416, true, true));
+    EXPECT_TRUE(s.stoppedWeaving());
+    EXPECT_FALSE(s.beginFrame(3432, true, true));
+    EXPECT_FALSE(s.stoppedWeaving());
+}
+
+TEST(SrWeaveState, PresentWaitFallsBackAfterLateAnswers) {
+    SWeavePolicy p;
+    p.lateStreakLimit = 3;
+    auto s            = readyState(p);
+    EXPECT_EQ(s.presentWaitUs(4000), 4000);
+    EXPECT_EQ(s.presentWaitUs(0), 0); // configured off: always one refresh behind
+
+    s.onWeaveAnswered(300, 4000);
+    EXPECT_EQ(s.lateStreak(), 0);
+    s.onWeaveAnswered(9000, 4000);
+    s.onWeaveAnswered(9000, 4000);
+    EXPECT_EQ(s.presentWaitUs(4000), 4000); // two late: still waiting
+    s.onWeaveAnswered(9000, 4000);
+    EXPECT_EQ(s.lateStreak(), 3);
+    EXPECT_EQ(s.presentWaitUs(4000), 0); // a slow helper no longer costs every frame the budget
+    s.onWeaveAnswered(9000, 4000);
+    EXPECT_EQ(s.lateStreak(), 3); // capped
+
+    s.onWeaveAnswered(3999, 4000); // one answer in time: back to the same frame
+    EXPECT_EQ(s.presentWaitUs(4000), 4000);
+
+    s.onWeaveAnswered(9000, 4000);
+    s.onLost(5000); // a new helper starts with a clean slate
+    EXPECT_EQ(s.lateStreak(), 0);
+}

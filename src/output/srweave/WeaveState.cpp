@@ -74,6 +74,7 @@ void CWeaveState::onLost(int64_t nowMs) {
     m_haveWant   = false;
     m_haveUnwant = false;
     m_sentAt.clear();
+    m_lateStreak = 0;
 }
 
 bool CWeaveState::suspend() {
@@ -92,6 +93,7 @@ void CWeaveState::disable() {
     m_haveWant   = false;
     m_haveUnwant = false;
     m_sentAt.clear();
+    m_lateStreak = 0;
 }
 
 eHelperPhase CWeaveState::phase() const {
@@ -107,6 +109,12 @@ int64_t CWeaveState::nextSpawnAtMs() const {
 }
 
 bool CWeaveState::beginFrame(int64_t nowMs, bool want3D, bool canWeave) {
+    m_wasWeaving = m_lastAnswer;
+    m_lastAnswer = decideWeaving(nowMs, want3D, canWeave);
+    return m_lastAnswer;
+}
+
+bool CWeaveState::decideWeaving(int64_t nowMs, bool want3D, bool canWeave) {
     const bool ABLE = m_phase == HELPER_READY && canWeave;
 
     if (!ABLE) {
@@ -140,6 +148,10 @@ bool CWeaveState::beginFrame(int64_t nowMs, bool want3D, bool canWeave) {
     }
 
     return m_weaving;
+}
+
+bool CWeaveState::stoppedWeaving() const {
+    return m_wasWeaving && !m_weaving;
 }
 
 eLensCommand CWeaveState::endFrame(bool presentedWoven) {
@@ -186,6 +198,31 @@ bool CWeaveState::stalled(int64_t nowMs) const {
 
 size_t CWeaveState::inFlight() const {
     return m_sentAt.size();
+}
+
+int64_t CWeaveState::presentWaitUs(int64_t budgetUs) const {
+    if (budgetUs <= 0 || m_lateStreak >= m_policy.lateStreakLimit)
+        return 0;
+    return budgetUs;
+}
+
+void CWeaveState::onWeaveAnswered(int64_t rttUs, int64_t budgetUs) {
+    if (budgetUs > 0 && rttUs > budgetUs)
+        m_lateStreak = std::min(m_lateStreak + 1, m_policy.lateStreakLimit);
+    else
+        m_lateStreak = 0;
+}
+
+int CWeaveState::lateStreak() const {
+    return m_lateStreak;
+}
+
+eWeaveFrame SrWeave::weaveFrameKind(bool weaves, bool reweaveEnabled, bool sceneChanged, bool haveSource) {
+    if (!weaves)
+        return WEAVE_FRAME_NONE;
+    if (reweaveEnabled && !sceneChanged && haveSource)
+        return WEAVE_FRAME_REWEAVE;
+    return WEAVE_FRAME_FULL;
 }
 
 static int roundEven(double v) {
