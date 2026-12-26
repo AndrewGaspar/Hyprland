@@ -2038,10 +2038,12 @@ TEST_CASE(stereoSrCaptureIsNotWoven) {
         getFromSocket(std::format("/output remove {}", SR_MON));
         getFromSocket("/eval hl.config({ stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, capture = '2d' } })");
         getFromSocket("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', '')");
+        getFromSocket("/dismissnotify"); // a toast blocks the solitary path, and later cases measure pixels
     }};
 
     ASSERT(waitForMonitorPresent(SR_MON, true), true);
     ASSERT(srWait("srHelper", "ready"), true);
+    getFromSocket("/dismissnotify"); // nothing but the window may be in the probed pixels
 
     OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
     OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
