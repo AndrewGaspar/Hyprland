@@ -1623,11 +1623,14 @@ The helper's only thread is its weave thread (protocol I/O and every weave). It 
 shared code as the compositor, `src/helpers/realtime/` (`docs/openxr/14-realtime-scheduling.md`):
 
 - **CPU.** At the top of `CHelper::run()`, before any weave, the thread is promoted to realtime
-  priority 11 (`SCHED_FIFO` with `RLIMIT_RTPRIO`, else `SCHED_RR` via rtkit), over nice -15, with
+  priority 11 (`SCHED_FIFO` with `RLIMIT_RTPRIO`, else `SCHED_RR` via rtkit, which the compositor
+  itself no longer uses: doc 14 §1a), over nice -15, with
   `SCHED_RESET_ON_FORK` so the LeiaSR runtime's own threads start ordinary. The one-off bring-up
   (`startup()`: Vulkan device, SR instance, lens) and the weaver creation run at `SCHED_OTHER`
   inside `Realtime::CScopedNormalPolicy` and are timed in the log. The RLIMIT_RTTIME safety net
-  (SIGXCPU demotes, backoff re-promotes from the poll loop) is the same as the compositor's.
+  (SIGXCPU demotes, backoff re-promotes from the poll loop) is the same as the compositor's, but
+  rtkit adds a hard limit: one kernel call over 200 ms gets the helper SIGKILLed. That costs a moment
+  of 2D; after two losses the helper is started at nice -15 only.
 - **Mode.** `--realtime 0|1|2`, which the compositor passes from `misc:realtime_scheduling` (only
   when it is not the default 2). 0 also skips the GPU priority request.
 - **GPU.** `CVulkanContext::init()` asks for a global queue priority through `VK_KHR_global_priority`

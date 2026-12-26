@@ -1,5 +1,10 @@
 # Realtime scheduling for the compositor, the OpenXR frame thread and the SR weave helper
 
+> **The rule: we never keep a thread of the compositor process realtime while a finite hard
+> `RLIMIT_RTTIME` applies.** rtkit insists on such a limit, so the compositor never uses rtkit for
+> realtime. It is realtime only through `RLIMIT_RTPRIO` (§4), and at nice -15 otherwise. The reason
+> is a lost session: §1a.
+
 Status: built on branch `rt-sched` (2026-12-25). Code: `src/helpers/realtime/` (shared by the
 compositor and `hypxr-srweave`), `src/managers/SchedulingManager.cpp` (compositor glue),
 `tools/hypxr-rtcheck/` (a standalone proof of the safety net). The helper side is in
@@ -7,12 +12,12 @@ compositor and `hypxr-srweave`), `src/managers/SchedulingManager.cpp` (composito
 
 ## 1. Goal
 
-A game or a busy app must never be able to starve the threads that put frames on screen. Those
-threads now run at a realtime CPU priority, above every ordinary thread on the machine:
+A game or a busy app must never be able to starve the threads that put frames on screen. Where that
+is safe, those threads run at a realtime CPU priority, above every ordinary thread on the machine:
 
 | thread | priority | why |
 |---|---|---|
-| compositor main thread | `SCHED_RR`/`FIFO` 10 | renders every desktop monitor and does the KMS commits (KWin does the same: main thread `SCHED_RR` with reset-on-fork) |
+| compositor main thread | `SCHED_FIFO` 10 | renders every desktop monitor and does the KMS commits (KWin does the same: main thread `SCHED_RR` with reset-on-fork) |
 | OpenXR frame thread | 12 | hard per-frame deadlines in the headset |
 | `hypxr-srweave` weave thread | 11 | the compositor waits on it for the same-frame present on a `stereo:sr` monitor |
 
@@ -22,6 +27,39 @@ audio still preempts us. The worker pools (shader, GL, disk, trace) are left alo
 No file capabilities and no sudo are involved. `setcap` would make the binaries secure-exec, and
 the Vulkan loader then ignores `VK_LOADER_DRIVERS_SELECT`, which is what keeps the helper (and, via
 `setcap` on monado-service, once broke GPU selection) off the NVIDIA dGPU.
+
+## 1a. The incident of 2026-12-25, and the mechanism
+
+At 23:22:41 `start-hyprland` logged `Hyprland terminated by signal 9` and the session was gone: no
+core, no crash report, no OOM message. The compositor's last log line is from 23:22:40.31. Its main
+thread was `SCHED_RR` 10 through rtkit, under `RLIMIT_RTTIME` soft 50 ms / hard 200 ms. The machine
+was loaded (a parallel test run, and a game being launched again and again); the safety net had
+already demoted the thread at 23:20:57 and 23:21:56, and it had been realtime again since 23:21:58.
+
+Nothing recorded who sent the SIGKILL: the kernel names it only with
+`kernel.print-fatal-signals=1` (`RT Watchdog Timeout (hard): Hyprland[pid]`), which is off by
+default. So the cause is inferred, but the mechanism is certain and was reproduced in a throwaway
+process: a realtime process with these limits and a demoting SIGXCPU handler survives a busy loop in
+user space and is SIGKILLed by one long system call (a large `write()` to a memfd).
+
+Why the handler cannot help (checked in the 7.3.6 source):
+
+- The scheduler tick counts a realtime thread's CPU time (`rt.timeout`), in the kernel as well as in
+  user space, and past the soft limit it only *queues* the check. With
+  `CONFIG_POSIX_CPU_TIMERS_TASK_WORK=y` (x86) that check runs when the thread returns to user mode.
+- The check (`check_thread_timers()`) looks at the **hard** limit first and stops there. So a kernel
+  call that takes a thread from under 50 ms to over 200 ms ends in SIGKILL, with no SIGXCPU at all.
+  DRM commits, mode sets, buffer validation and memory reclaim are such calls.
+- Handling SIGXCPU on another thread does not help either: with it blocked on the busy thread and a
+  dedicated thread waiting for it, the process was killed all the same (3 of 3 runs).
+
+Why rtkit cannot be used without this risk:
+
+- rtkit refuses a realtime request (`verify_process_rttime()`, before and after the grant) unless the
+  process's hard `RLIMIT_RTTIME` is at most its `RTTimeUSecMax`, 200 ms.
+- The limit cannot be raised again after the grant: raising a hard limit takes `CAP_SYS_RESOURCE`
+  (tried: `EPERM`). It belongs to the process, not the thread, and every child inherits it.
+- `MakeThreadHighPriority` (nice) has no such check and needs no limit.
 
 ## 2. How a thread gets promoted
 
@@ -35,15 +73,27 @@ the Vulkan loader then ignores `VK_LOADER_DRIVERS_SELECT`, which is what keeps t
    library spawns later (GDBus's worker, the LeiaSR runtime's threads) are ordinary.
 2. **Nice -15**: `setpriority()` if `RLIMIT_NICE` allows it, else rtkit `MakeThreadHighPriority`
    (clamped to its `MinNiceLevel`). Every promoted thread holds this underneath its realtime
-   policy, so a demotion lands at nice -15, not at nice 0.
-3. **Realtime**, with `misc:realtime_scheduling = 2`:
-   - `sched_setscheduler(SCHED_FIFO | SCHED_RESET_ON_FORK)` directly when `RLIMIT_RTPRIO` allows
-     the priority (a `limits.conf` realtime group);
-   - else rtkit `MakeThreadRealtime(tid, prio)` (clamped to `MaxRealtimePriority`), which grants
+   policy, so a demotion lands at nice -15, not at nice 0. rtkit allows a user 25 requests in 20 s,
+   all programs together, so a denied request is repeated up to 5 times, 30 s apart.
+3. **Realtime**, with `misc:realtime_scheduling = 2`, decided by `choosePath()`
+   (`RealtimePolicy.cpp`) from the kind of process:
+   - the compositor is `PROCESS_ESSENTIAL` (the default). With a finite hard `RLIMIT_RTTIME` it does
+     not go realtime at all, whoever set the limit. Otherwise it calls
+     `sched_setscheduler(SCHED_FIFO | SCHED_RESET_ON_FORK)` directly when `RLIMIT_RTPRIO` allows the
+     priority, and stays at nice -15 when it does not;
+   - `hypxr-srweave` is `PROCESS_DISPOSABLE`: directly when allowed, else rtkit
+     `MakeThreadRealtime(tid, prio)` (clamped to `MaxRealtimePriority`), which grants
      `SCHED_RR | SCHED_RESET_ON_FORK`. rtkit refuses unless the process's hard `RLIMIT_RTTIME` is
      finite and at most its `RTTimeUSecMax` (200 ms by default), so that is set first (§3).
 4. One log line says what was obtained, e.g.
-   `realtime: compositor main (tid 1234): SCHED_RR 10, nice -15, reset-on-fork — realtime via rtkit, RLIMIT_RTTIME soft 50 ms / hard 200 ms; nice via rtkit`.
+   `realtime: compositor main (tid 1234): SCHED_FIFO 10, nice -15, reset-on-fork — realtime via direct, RLIMIT_RTTIME soft 50 ms / hard unlimited; nice via rtkit`,
+   or why it was not taken (`realtime not taken (refused for safety: ...)`) and how to allow it.
+
+**Why the helper may use rtkit.** Killing it costs a moment of 2D on one monitor, not the session: the
+compositor sees its socket close, shows 2D and respawns it. Realtime is worth it there: under load it
+cut the weave's p95 round trip about 9 times (§6). It cannot loop: after two losses in the lifetime of
+the monitor's weave controller (whatever the cause; the count is never reset), the helper is started
+with `--realtime 1` (`helperMode()`), so nothing can kill it that way again.
 
 rtkit is reached over the system bus with GDBus (gio is already a compositor dependency). The
 compositor promotes its main thread in `CCompositor::startCompositor()`, right before the event
@@ -54,12 +104,24 @@ withdrawn before the thread exits, so a stale tid is never acted on.
 
 ## 3. The safety net (RLIMIT_RTTIME)
 
-A realtime thread that never sleeps would starve everything below it, and rtkit insists on a hard
-`RLIMIT_RTTIME`, which is **SIGKILL** — and SIGKILL of the compositor ends the session. So:
+A realtime thread that never sleeps would starve everything below it. So:
 
-- `RLIMIT_RTTIME` soft **50 ms**, hard **200 ms** (rtkit path) or hard unchanged (direct path: no
-  SIGKILL is added where there was none). These count CPU time a realtime thread uses without
-  blocking; any sleep resets the count (`enqueue_task_rt()` zeroes `rt.timeout` on wakeup).
+- `RLIMIT_RTTIME` soft **50 ms**. The hard limit, which is **SIGKILL**, is left alone on the direct
+  path (always, in the compositor) and is **200 ms** only in a helper that went through rtkit.
+  These count CPU time a realtime thread uses without blocking; any sleep of a realtime thread
+  resets the count (`enqueue_task_rt()` zeroes `rt.timeout` on wakeup).
+- With the soft limit alone, a runaway in user space is demoted after 50 ms. A long kernel call is
+  demoted when it returns; until then it holds its CPU, but nothing is killed.
+- **The count survives a demotion.** Only a wakeup *as a realtime thread* zeroes it: not a change of
+  policy, and not a sleep at `SCHED_OTHER`. Measured: a thread re-promoted while it was running got
+  its next SIGXCPU after 26 ms instead of 50; promoted while asleep, after 55 ms. After a demotion by
+  the net it would be over the limit at once, and a few of those would use up the backoff. So a
+  thread that promotes itself directly sleeps 100 µs right after (through rtkit, waiting for the
+  D-Bus reply does the same), and another thread is re-promoted after a demotion only while it is
+  asleep (tried again every 25 ms).
+- **The hard limit is watched.** If anything in the compositor process lowers it later (a library
+  asking rtkit for its own thread has to), the compositor's threads leave realtime at the next check,
+  at most 10 s later.
 - A **SIGXCPU handler** (raw syscalls and lock-free atomics only) demotes every realtime thread
   of ours to `SCHED_OTHER` by tid the moment the soft limit fires — the signal goes to the thread
   group and may land on any thread. It also puts the soft limit back: the kernel raises it by one
@@ -71,7 +133,8 @@ A realtime thread that never sleeps would starve everything below it, and rtkit 
 - The same loop notices a silent demotion (rtkit's starvation watchdog demotes everything without
   a signal) at most once a second and treats it the same way.
 - Forked children (`exec`, Xwayland, hyprutils `CProcess`) get the soft limit the process started
-  with, within the lowered hard limit (`pthread_atfork`), so they never see our 50 ms SIGXCPU.
+  with (`pthread_atfork`), so they never see our 50 ms SIGXCPU. The compositor never changes its
+  hard limit, so they get exactly the limits it was started with.
   `posix_spawn` and `popen` skip atfork handlers: `hypxr-srweave` sets its own limits, and the
   short-lived `popen` helpers (`lspci` for systeminfo, ...) keep the 50 ms soft limit, which only
   matters to a process that goes realtime itself.
@@ -80,7 +143,7 @@ A realtime thread that never sleeps would starve everything below it, and rtkit 
 **Known long bursts run at `SCHED_OTHER` instead.** `Realtime::CScopedNormalPolicy` demotes the
 calling thread (nice kept) for a section, logs the section's CPU and wall time, and leaves the
 re-promotion to the next `service()` — the end of the loop iteration — so several sections in one
-iteration cost one rtkit round trip (~4 ms) and the iteration itself never waits on D-Bus. It acts
+iteration cost one re-promotion (in the helper, an rtkit round trip of ~4 ms). It acts
 only on the thread that services the scheduler (the compositor's main thread, the helper's weave
 thread); elsewhere (the OpenXR frame thread) it is a no-op. It wraps:
 - the config reload (Lua, plugin loads, rule rebuilds);
@@ -90,15 +153,56 @@ thread); elsewhere (the OpenXR frame thread) it is a no-op. It wraps:
 - in the helper, its startup and the weaver creation.
 
 Anything else that runs long trips the safety net, which is the designed fallback. Frequent calls
-(`hyprctl eval`, ...) are not wrapped, so they do not pay a D-Bus round trip each.
+(`hyprctl eval`, ...) are not wrapped, so they do not pay for a re-promotion each.
 
 Burst measurements and the choice of 50 ms: §6.
 
 ## 4. Configuration
 
 ```lua
-hl.config({ misc = { realtime_scheduling = 2 } }) -- 0 off, 1 nice -15 only, 2 realtime (default)
+hl.config({ misc = { realtime_scheduling = 2 } }) -- 0 off, 1 nice -15 only, 2 realtime where safe (default)
 ```
+
+**What 2 gives.** On a stock install `RLIMIT_RTPRIO` is 0: the compositor's threads run at nice -15,
+and the helper is realtime through rtkit. Nice -15 is weaker than it sounds: with systemd's CPU
+controller on, nice only ranks threads inside one cgroup branch. Between the compositor
+(`session.slice`) and apps (`app.slice`) the slices' `CPUWeight` decides (500 to 100 on the Omarchy
+laptop). That still favours the compositor, but unlike realtime it is a share, not a guarantee.
+
+### Allowing realtime safely
+
+Two conditions, both visible in `/proc/$(pidof Hyprland)/limits`: `Max realtime priority` at least 12
+(20 suggested), and `Max realtime timeout` with a hard limit of `unlimited` (the default). As root:
+
+```
+# /etc/security/limits.d/50-hypxrland-realtime.conf
+<user>  -  rtprio  20
+```
+
+Then **reboot**. Logging out is not always enough, because of how a session gets its limits:
+
+- With uwsm, the compositor is a service of the systemd **user manager** (`user@<uid>.service`), so
+  it has that manager's limits, not those of the login shell or the display manager. The manager
+  opens the PAM session `systemd-user`, which on Arch includes `system-auth` and so `pam_limits`;
+  systemd applies its own `Limit*=` settings first, so `pam_limits` wins. The line above therefore
+  reaches the compositor, but only in a user manager started after the change. The manager outlives a
+  logout while another session is open or lingering is on.
+- On a distribution whose `systemd-user` PAM stack has no `pam_limits`, use a drop-in for the system
+  unit instead: `/etc/systemd/system/user@.service.d/realtime.conf` with `[Service]` and
+  `LimitRTPRIO=20`. It applies to every user.
+- `LimitRTPRIO=` in a *user* unit (`wayland-wm@.service`) cannot grant it: an unprivileged manager
+  cannot go above its own hard limit (tried: it stays 0, without an error).
+- A compositor started from a tty or a display manager without uwsm gets the login session's limits,
+  through the same `limits.d` line.
+- Do not set `rttime` in `limits.d` or `LimitRTTIME=`: a finite hard limit makes the compositor
+  refuse realtime.
+
+**What it means.** Every process of that user may then use realtime priorities up to 20, without
+asking rtkit. A runaway one can hold a CPU against everything ordinary, except for the share the
+kernel's fair server keeps for ordinary threads (50 ms of each second). Ours are guarded by the soft
+limit; other programs guard themselves or not. That is the usual trade-off of an audio workstation
+(Arch's `realtime-privileges` package grants its `realtime` group the same thing, up to 98). Never
+use `setcap` instead (§1).
 
 One option for all three threads: the compositor passes it to the helper as `--realtime N` (only
 when it is not 2, the helper's default, so a `stereo_sr:helper` older than the flag still starts).
@@ -115,10 +219,29 @@ unprivileged thread cannot clear it). Configs shared with older builds can guard
   how realtime and nice were obtained, demotions, and the `RLIMIT_RTTIME` / SIGXCPU count.
 - `hyprctl monitors` on a `stereo:sr` monitor: the `sr:` line (and `srHelperSched` in JSON) shows
   the helper's live policy.
+- When realtime was refused, the `Scheduling` block and the log say why and how to allow it.
 - The log has a `realtime:` line for each change of what a thread obtained, each demotion and each
   guarded section (a routine re-promotion after a guarded section is silent).
 
 ## 6. Tests and measurements (2026-12-25, Framework laptop: AMD iGPU + NVIDIA dGPU, kernel 7.3)
+
+**After the incident** (this box, `RLIMIT_RTPRIO` 0):
+- gtests: the decision (`choosePath`: rtkit only, direct, finite hard limit, helper), the helper's
+  downgrade, and two that run the scheduler in a fresh process: its hard limit must stay as it was
+  and one 1.2 GiB `write()` must not kill it; under an inherited 200 ms hard limit it must refuse.
+- `hypxr-rtcheck` (the compositor's rule): not realtime, nice -15, limits untouched here and in a
+  child, one 554 ms kernel call survived. `hypxr-rtcheck --disposable` (the helper's rule, through
+  rtkit): two busy loops demoted by SIGXCPU, and a full budget (64.7 ms) after a guarded section
+  entered with 35 ms spent.
+- `build-debug/Hyprland` nested in a headless labwc: main thread `SCHED_OTHER`, nice -15, hard
+  `RLIMIT_RTTIME` unlimited for it and for an `exec`'d child; started under a 200 ms hard limit it
+  refuses realtime for that reason. hyprtester's `realtimeSchedulingStatus` checks the same.
+- **Not tested: the direct path in a real process.** Nothing unprivileged can be given
+  `RLIMIT_RTPRIO` here. `hypxr-rtcheck` covers it once it is granted: run it before relying on it.
+
+
+The rest of this section was measured before the incident, when the compositor still used rtkit. The
+helper's numbers still hold; the compositor's realtime ones describe a path it no longer takes.
 
 The box: `RLIMIT_RTPRIO` 0, so the direct path is unused; rtkit-daemon with `MaxRealtimePriority`
 20, `MinNiceLevel` -15, `RTTimeUSecMax` 200000; polkit grants rtkit's actions to active and
@@ -190,19 +313,21 @@ the fix is a guard around it, not a higher limit.
 
 On the real session (after installing a build with this branch):
 
-1. `hyprctl systeminfo | sed -n '/^Scheduling/,/^$/p'` — expect
-   `compositor main (tid N): SCHED_RR 10, nice -15, reset-on-fork; realtime rtkit, nice rtkit` and
-   `RLIMIT_RTTIME soft 50 ms / hard 200 ms, SIGXCPU 0`. `chrt -p $(pidof Hyprland)` agrees (read
-   only).
-2. `grep 'realtime:' "$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.log"` — one
-   "obtained" line at start; no `DEMOTED` lines in normal use.
+1. `hyprctl systeminfo | sed -n '/^Scheduling/,/^$/p'` — without the grant of §4, expect
+   `compositor main (tid N): SCHED_OTHER, nice -15, reset-on-fork; realtime none, nice rtkit (refused
+   for safety: ...)` and the hint. With it: `SCHED_FIFO 10, ...; realtime direct` and `RLIMIT_RTTIME
+   soft 50 ms / hard unlimited`. **Never a finite hard limit**: `grep 'realtime timeout'
+   /proc/$(pidof Hyprland)/limits` must end in `unlimited`.
+2. `grep 'realtime:' "$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.log"` — one line at
+   start saying what was obtained, or why not; no `DEMOTED` lines in normal use.
 3. Spawn anything (`SUPER+Return`), then `chrt -p <its pid>` — `SCHED_OTHER`, and `ps -o ni -p` 0.
 4. `hyprctl reload` a few times, then step 1 again: `SCHED_OTHER sections: last config reload X ms
-   CPU` gives the real config's reload cost; the main thread is `SCHED_RR 10` again.
-5. With OpenXR: the block gains `openxr frame (tid M): SCHED_RR 12, ...` while a session runs.
+   CPU` gives the real config's reload cost; the main thread is back at what step 1 showed.
+5. With OpenXR: the block gains an `openxr frame (tid M)` line while a session runs (`SCHED_FIFO 12`
+   with the grant).
 6. With the Odyssey 3D in `stereo:sr`: `hyprctl monitors` — the `sr:` line shows the helper at
    `SCHED_RR 11, nice -15, reset-on-fork`; its log line `GPU queue priority: ...`.
-7. Feel: a game or a `make -j$(nproc)` running should no longer stutter the cursor/desktop; in VR
+7. Feel, with the grant: a game or a `make -j$(nproc)` running should no longer stutter the cursor/desktop; in VR
    the headset should not judder from CPU load.
 8. To rule it out when debugging: `hl.config({ misc = { realtime_scheduling = 0 } })` (live).
 
@@ -213,9 +338,11 @@ On the real session (after installing a build with this branch):
   `CAP_SYS_NICE` or DRM master: on this laptop it gets medium (doc 13 §15).
 - `SIGXCPU` is also what `RLIMIT_CPU` sends; once the handler is installed it swallows that too.
   Nothing in a desktop session sets `RLIMIT_CPU`.
-- A single syscall that spins in the kernel for more than ~150 ms without sleeping cannot be
-  interrupted by the handler before the hard limit. That would be a kernel driver bug.
-- Children of the compositor inherit the lowered hard `RLIMIT_RTTIME` (200 ms; it cannot be raised
-  again without `CAP_SYS_RESOURCE`). Apps that go realtime through rtkit already live under the
-  same cap; an app that gets realtime from `limits.conf` and burns more than 200 ms of realtime CPU
-  without sleeping would now be killed where it used to run.
+- A library that makes its *own* thread realtime inside the compositor process (rtkit, with the hard
+  limit that needs) is outside our control: ours then step down, but that thread can still get the
+  process killed. Nothing the compositor loads today does this.
+- The helper, when realtime through rtkit, can still be killed by one long kernel call (§1a, §2).
+- On the direct path a kernel call that never sleeps holds its CPU at realtime priority until it
+  returns. Nothing is killed, but whatever else waits for that CPU waits too.
+- `posix_spawn` and `popen` children of a compositor on the direct path keep the 50 ms soft limit
+  (§3); it matters only to one that goes realtime without setting its own.
