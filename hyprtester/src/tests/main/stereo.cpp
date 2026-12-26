@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -2102,4 +2103,197 @@ TEST_CASE(stereoSrCaptureIsNotWoven) {
     ASSERT(after.size(), POINTS.size());
     EXPECT(after == ref, true);
     EXPECT(monitorField(SR_MON, "srWeaving"), std::string("false"));
+}
+
+// stereoSrSameFrameAndReweave — the two stereo:sr frame-cost levers (docs/openxr/13-stereo-sr.md
+// §5.3 as built), driven by the fake helper (which answers a WEAVE as soon as its acquire fence
+// signals). What it pins: a weaving output presents THIS frame's weave (srSameFrame follows
+// srFramesWoven); an unchanged scene is re-woven rather than composited again (srReweaves grows);
+// `stereo_sr:reweave = false` and `present_wait_us = 0` restore the as-built behaviour; a helper
+// slower than the budget never stalls or loses the output, it is just shown one refresh behind.
+// The compositor's CPU and GPU time per frame for each configuration is logged, not asserted (the
+// container shares its GPU with whatever else runs).
+TEST_CASE(stereoSrSameFrameAndReweave) {
+    constexpr const char* SR_MON = "HYPRTEST-SR";
+    const std::string     FAKE   = binaryDir + "/../tools/hypxr-srweave/hypxr-srweave-fake";
+    if (access(FAKE.c_str(), X_OK) != 0) {
+        NLog::log("{}{} not built: skipping the stereo:sr same-frame case", Colors::YELLOW, FAKE);
+        return;
+    }
+
+    const auto exeOf = [](const std::string& pid) -> std::string {
+        std::error_code ec;
+        const auto      P = std::filesystem::read_symlink("/proc/" + pid + "/exe", ec);
+        return ec ? "" : P.string();
+    };
+    const auto fakeAlive = [&](const std::string& pid) { return !pid.empty() && pid != "-1" && exeOf(pid) == std::filesystem::canonical(FAKE).string(); };
+    const auto srWait    = [&](const std::string& key, const std::string& want, int seconds = 8) {
+        for (int i = 0; i < seconds * 10; ++i) {
+            if (monitorField(SR_MON, key) == want)
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        NLog::log("{}{} stayed '{}' (wanted '{}')", Colors::YELLOW, key, monitorField(SR_MON, key), want);
+        return false;
+    };
+    const auto num = [&](const std::string& key) -> long long {
+        try {
+            return std::stoll(monitorField(SR_MON, key));
+        } catch (...) { return -1; }
+    };
+
+    // the compositor is the fake helper's parent: read its CPU (utime+stime, clock ticks) and its
+    // GPU time (drm-engine-gfx of every DRM client fd it holds, ns) from /proc
+    const auto compositorPid = [&]() -> std::string {
+        const auto    PID = monitorField(SR_MON, "srHelperPid");
+        std::ifstream stat("/proc/" + PID + "/stat");
+        std::string   line;
+        std::getline(stat, line);
+        const auto CLOSE = line.rfind(')');
+        if (CLOSE == std::string::npos)
+            return "";
+        std::istringstream rest(line.substr(CLOSE + 2));
+        std::string        state, ppid;
+        rest >> state >> ppid;
+        return ppid;
+    };
+    struct SCost {
+        long long woven = 0, sameFrame = 0, reweaves = 0;
+        double    cpuMs = 0, gpuMs = 0;
+        bool      gpuKnown = false;
+    };
+    const auto sample = [&](const std::string& pid) {
+        SCost         c{.woven = num("srFramesWoven"), .sameFrame = num("srSameFrame"), .reweaves = num("srReweaves")};
+        std::ifstream stat("/proc/" + pid + "/stat");
+        std::string   line;
+        std::getline(stat, line);
+        if (const auto CLOSE = line.rfind(')'); CLOSE != std::string::npos) {
+            std::istringstream       rest(line.substr(CLOSE + 2));
+            std::vector<std::string> f;
+            for (std::string t; rest >> t;)
+                f.push_back(t);
+            if (f.size() > 12)
+                c.cpuMs = (std::stod(f[11]) + std::stod(f[12])) * 1000.0 / sysconf(_SC_CLK_TCK);
+        }
+        std::error_code                  ec;
+        std::map<std::string, long long> perClient; // drm-client-id -> gfx ns
+        for (const auto& E : std::filesystem::directory_iterator("/proc/" + pid + "/fdinfo", ec)) {
+            std::ifstream info(E.path());
+            std::string   client;
+            long long     gfx = -1;
+            for (std::string l; std::getline(info, l);) {
+                if (l.starts_with("drm-client-id:"))
+                    client = l.substr(14);
+                else if (l.starts_with("drm-engine-gfx:"))
+                    gfx = std::stoll(l.substr(15));
+            }
+            if (!client.empty() && gfx >= 0)
+                perClient[client] = gfx;
+        }
+        for (const auto& [id, ns] : perClient) {
+            c.gpuMs += ns / 1e6;
+            c.gpuKnown = true;
+        }
+        return c;
+    };
+    // weave for `ms` with the scene untouched and report the deltas
+    const auto measure = [&](const char* label, int ms) {
+        const auto PID = compositorPid();
+        const auto A   = sample(PID);
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        const auto B      = sample(PID);
+        SCost      d      = {.woven = B.woven - A.woven, .sameFrame = B.sameFrame - A.sameFrame, .reweaves = B.reweaves - A.reweaves};
+        const auto FRAMES = std::max<long long>(1, d.woven);
+        NLog::log("{}stereo:sr cost [{}]: {} woven frames, {} same-frame, {} re-weaves; compositor CPU {:.3f} ms/frame, GPU {} ms/frame", Colors::YELLOW, label, d.woven,
+                  d.sameFrame, d.reweaves, (B.cpuMs - A.cpuMs) / FRAMES, B.gpuKnown ? std::format("{:.3f}", (B.gpuMs - A.gpuMs) / FRAMES) : std::string{"n/a"});
+        return d;
+    };
+
+    const auto setup = [&](const char* mode) {
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        waitForMonitorPresent(SR_MON, false);
+        // (no OK(): it returns from the enclosing function, which here is this lambda)
+        if (getFromSocket(std::format("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', '{}')", mode)) != "ok" || declareMonitor(SR_MON, CONTROL_MODE, "sr") != "ok" ||
+            getFromSocket(std::format("/output create headless {}", SR_MON)) != "ok")
+            return false;
+        return waitForMonitorPresent(SR_MON, true) && srWait("srHelper", "ready");
+    };
+
+    OK(getFromSocket(
+        std::format("/eval hl.config({{ stereo_sr = {{ helper = '{}', lens_on_delay_ms = 100, lens_off_delay_ms = 800, present_wait_us = 8000, reweave = true }} }})", FAKE)));
+    CScopeGuard guard = {[&]() {
+        Tests::killAllWindows();
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        getFromSocket("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', 'ok')");
+        getFromSocket("/eval hl.config({ stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, present_wait_us = 4000, reweave = true } })");
+    }};
+
+    ASSERT(setup("ok"), true);
+    EXPECT(monitorField(SR_MON, "srProtocol"), std::string("2"));
+    ASSERT(fakeAlive(monitorField(SR_MON, "srHelperPid")), true);
+
+    OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
+    OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+    const int     WINDOWS_BEFORE = Tests::windowCount();
+    SWindowClient client;
+    ASSERT(client.waitForWindow(WINDOWS_BEFORE), true);
+    Tests::sync();
+    ASSERT(srWait("srWeaving", "true"), true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the window's first frames settle
+
+    // same frame and re-weave: a static scene is woven every vblank, from this frame, without a composite
+    const auto BOTH = measure("same-frame + re-weave", 2000);
+    EXPECT(BOTH.woven >= 60, true);
+    EXPECT(BOTH.sameFrame * 10 >= BOTH.woven * 9, true);
+    EXPECT(BOTH.reweaves * 2 >= BOTH.woven, true);
+    EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
+
+    // as built before: every weaving frame composites both eyes
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { reweave = false } })"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto FULL = measure("same-frame, no re-weave", 2000);
+    EXPECT(FULL.woven >= 60, true);
+    EXPECT(FULL.reweaves, 0);
+    EXPECT(FULL.sameFrame * 10 >= FULL.woven * 9, true);
+
+    // ...and presents the previous frame's weave
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { present_wait_us = 0 } })"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto BEHIND = measure("one behind, no re-weave (the v1 path)", 2000);
+    EXPECT(BEHIND.woven >= 60, true);
+    EXPECT(BEHIND.sameFrame * 10 <= BEHIND.woven, true);
+
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { present_wait_us = 8000, reweave = true } })"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // damage while weaving is composited, not re-woven: the scene moves, the re-weave rate drops
+    {
+        const auto X0 = num("x"), Y0 = num("y");
+        const auto R0 = num("srReweaves"), W0 = num("srFramesWoven");
+        for (int i = 0; i < 40; ++i) {
+            OK(getFromSocket(std::format("/dispatch hl.dsp.cursor.move({{ x = {}, y = {} }})", X0 + 100 + (i * 10), Y0 + 300)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+        const auto R1 = num("srReweaves"), W1 = num("srFramesWoven");
+        NLog::log("{}stereo:sr while the cursor moves: {} woven, {} re-weaves", Colors::YELLOW, W1 - W0, R1 - R0);
+        EXPECT((W1 - W0) > (R1 - R0), true);
+    }
+
+    // a helper that always misses the budget: still woven, never lost, shown one refresh behind
+    Tests::killAllWindows();
+    Tests::waitUntilWindowsN(0);
+    ASSERT(setup("slow=30"), true);
+    OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+    const int     WINDOWS_SLOW = Tests::windowCount();
+    SWindowClient slowClient;
+    ASSERT(slowClient.waitForWindow(WINDOWS_SLOW), true);
+    Tests::sync();
+    ASSERT(srWait("srWeaving", "true"), true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const auto SLOW = measure("slow helper (30 ms per weave)", 2000);
+    EXPECT(SLOW.woven >= 60, true);
+    EXPECT(SLOW.sameFrame * 10 <= SLOW.woven, true);
+    EXPECT(monitorField(SR_MON, "srLateStreak"), std::string("3"));
+    EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
+    EXPECT(monitorField(SR_MON, "srWeaving"), std::string("true"));
 }

@@ -12,7 +12,8 @@
 //                             pattern (refuses non-LINEAR outputs, so the compositor falls back to
 //                             LINEAR, and paints every output it accepts with FAKE_WOVEN_PATTERN:
 //                             1-pixel columns alternating magenta and green, the stand-in for a woven
-//                             image that a capture test must never see in a 2D capture)
+//                             image that a capture test must never see in a 2D capture) |
+//                             slow=MS (answers every WEAVE MS ms late: a helper that misses the frame)
 
 #include "Protocol.hpp"
 #include "Transport.hpp"
@@ -26,11 +27,13 @@
 
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <print>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 
 using namespace SrWeave;
@@ -101,6 +104,7 @@ int main(int argc, char** argv) {
     const int  H         = X == std::string_view::npos ? 1080 : toInt(PANEL.substr(X + 1), 1080);
     const auto MODE      = envOr("HYPXR_SRWEAVE_FAKE_MODE", "ok");
     const int  EXITAFTER = MODE.starts_with("exit-after=") ? toInt(MODE.substr(11), 0) : -1;
+    const int  SLOWMS    = MODE.starts_with("slow=") ? toInt(MODE.substr(5), 0) : 0;
 
     std::println(stderr, "fake helper: pid {} panel {}x{} mode {} allow-lens {}", getpid(), W, H, MODE, allowLens);
 
@@ -121,7 +125,8 @@ int main(int argc, char** argv) {
         status.message = "fake: version mismatch";
     }
 
-    int weaves = 0;
+    int      weaves = 0, reweaves = 0, badReweaves = 0;
+    uint32_t lastInput = 0;
     while (true) {
         auto got = Transport::receive(fd, false);
         if (got.status == Transport::RECV_EOF) {
@@ -137,7 +142,9 @@ int main(int argc, char** argv) {
         std::visit(
             [&]<typename T>(T& m) {
                 if constexpr (std::is_same_v<T, SHello>) {
-                    std::println(stderr, "fake helper: HELLO from {}", m.clientName);
+                    if (status.state != STATE_FAILED)
+                        status.protocol = negotiateRevision(m.protoMin, m.protoMax);
+                    std::println(stderr, "fake helper: HELLO from {} (protocol {}..{}, using {})", m.clientName, m.protoMin, m.protoMax, status.protocol);
                     (void)Transport::send(fd, status, ++seq);
                 } else if constexpr (std::is_same_v<T, SImportBuffer>) {
                     bool OK = MODE != "fail-import";
@@ -160,6 +167,16 @@ int main(int argc, char** argv) {
                         pollfd p{.fd = m.acquireFence.get(), .events = POLLIN, .revents = 0};
                         poll(&p, 1, 1000);
                     }
+                    if (SLOWMS > 0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(SLOWMS));
+                    // a re-weave must name the input the previous weave read: the compositor only
+                    // re-weaves the composite it packed last
+                    if (m.flags & WEAVE_INPUT_UNCHANGED) {
+                        ++reweaves;
+                        if (m.inputId != lastInput && ++badReweaves <= 3)
+                            std::println(stderr, "fake helper: [sr error] WEAVE {} re-weaves input {}, but the last weave read input {}", m.frameId, m.inputId, lastInput);
+                    }
+                    lastInput = m.inputId;
                     SWeaveDone done;
                     done.frameId  = m.frameId;
                     done.outputId = m.outputId;
@@ -168,7 +185,7 @@ int main(int argc, char** argv) {
                     done.tracking = TRACKING_SIMULATED;
                     (void)Transport::send(fd, done, ++seq);
                     if (++weaves == 1 || weaves % 600 == 0)
-                        std::println(stderr, "fake helper: {} weaves", weaves);
+                        std::println(stderr, "fake helper: {} weaves, {} re-weaves", weaves, reweaves);
                     if (EXITAFTER >= 0 && weaves >= EXITAFTER) {
                         std::println(stderr, "fake helper: exiting after {} weaves (simulated crash)", weaves);
                         std::_Exit(3);
@@ -178,7 +195,7 @@ int main(int argc, char** argv) {
                     std::println(stderr, "fake helper: SET_LENS {} -> lens {}", lensName(m.want), lensName(status.lens));
                     (void)Transport::send(fd, status, ++seq);
                 } else if constexpr (std::is_same_v<T, SShutdown>) {
-                    std::println(stderr, "fake helper: SHUTDOWN");
+                    std::println(stderr, "fake helper: SHUTDOWN after {} weaves, {} re-weaves", weaves, reweaves);
                     quit = true;
                 }
             },
