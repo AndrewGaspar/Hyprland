@@ -27,6 +27,10 @@ void CWeaveState::setPolicy(const SWeavePolicy& policy) {
     m_policy = policy;
 }
 
+const SWeavePolicy& CWeaveState::policy() const {
+    return m_policy;
+}
+
 bool CWeaveState::shouldSpawn(int64_t nowMs) const {
     if (m_phase == HELPER_STOPPED)
         return true;
@@ -199,8 +203,41 @@ SGateSet SrWeave::gatesFor(bool weaving, bool lensOnRequested, std::optional<int
     return {
         .softwareCursor = HELD,
         .noScanout      = HELD,
-        .noVRR          = STANDING || (msSinceWant && *msSinceWant < VRRHOLD),
+        .noVRR          = !policy.vrrIn3D && (STANDING || (msSinceWant && *msSinceWant < VRRHOLD)),
     };
+}
+
+double SrWeave::vrrWeaveHz(int64_t configuredHz, double modeHz, std::optional<double> panelMinHz) {
+    double hz = configuredHz > 0 ? sc<double>(configuredHz) : 60.0;
+    if (panelMinHz && *panelMinHz > 0)
+        hz = std::max(hz, *panelMinHz);
+    if (modeHz > 0)
+        hz = std::min(hz, modeHz);
+    return std::max(hz, 1.0);
+}
+
+int64_t SrWeave::vrrWeaveIntervalUs(double weaveHz) {
+    return sc<int64_t>(std::llround(1e6 / std::max(weaveHz, 1.0)));
+}
+
+int64_t SrWeave::vrrReweaveWaitUs(int64_t nowUs, int64_t lastFrameUs, double weaveHz, int64_t toleranceUs) {
+    const int64_t LEFT = lastFrameUs + vrrWeaveIntervalUs(weaveHz) - nowUs;
+    return LEFT <= toleranceUs ? 0 : LEFT;
+}
+
+int64_t SrWeave::vrrTargetPresentNs(int64_t nowNs, int64_t lastPresentNs, int64_t minFrameIntervalNs, int64_t latencyNs) {
+    const int64_t READY = nowNs + std::max<int64_t>(0, latencyNs);
+    if (lastPresentNs <= 0)
+        return READY;
+    return std::max(READY, lastPresentNs + std::max<int64_t>(0, minFrameIntervalNs));
+}
+
+std::optional<int64_t> SrWeave::vrrUpdateLatencyNs(std::optional<int64_t> estimateNs, int64_t sampleNs, int64_t maxNs) {
+    if (sampleNs < 0 || sampleNs > maxNs)
+        return estimateNs;
+    if (!estimateNs)
+        return sampleNs;
+    return *estimateNs + ((sampleNs - *estimateNs) / 8);
 }
 
 const char* SrWeave::gatesName(const SGateSet& gates) {
@@ -222,7 +259,9 @@ SGateSet CWeaveState::gates(int64_t nowMs) const {
 std::optional<int64_t> CWeaveState::nextGateChangeAtMs(int64_t nowMs) const {
     if (m_weaving || m_lensOn || !m_haveLastWant)
         return std::nullopt;
-    for (const int64_t AT : {m_lastWantAt + m_policy.lensOffDelayMs, m_lastWantAt + std::max(m_policy.lensOffDelayMs, m_policy.vrrHoldMs)}) {
+    // under VRR in 3D nothing is held for VRR, so the off delay is the only deadline
+    const int64_t VRRHOLD = m_policy.vrrIn3D ? m_policy.lensOffDelayMs : std::max(m_policy.lensOffDelayMs, m_policy.vrrHoldMs);
+    for (const int64_t AT : {m_lastWantAt + m_policy.lensOffDelayMs, m_lastWantAt + VRRHOLD}) {
         if (AT > nowMs)
             return AT;
     }

@@ -23,7 +23,12 @@ namespace SrWeave {
         int lateStreakLimit = 3;
         // VRR stays off this long after stereo content was last wanted, so a 3D film with short 2D
         // interludes does not flip adaptive sync (a commit of its own) at every lens transition
-        int64_t vrrHoldMs         = 10000;
+        int64_t vrrHoldMs = 10000;
+        // VRR in 3D (docs/openxr/13-stereo-sr.md §5.6): VRR is configured for the monitor and
+        // stereo_sr:vrr_in_3d is on. VRR then stays as the user configured it while weaving, and
+        // the weave is paced by content plus a minimum rate instead of every vblank; the VRR gate
+        // and its hold above apply only when this is false.
+        bool    vrrIn3D           = false;
         int     notifyAfterLosses = 2;      // this many losses in a row: the respawn did not help, tell the user
         int64_t notifyIntervalMs  = 300000; // ...and never more often than this
     };
@@ -60,9 +65,34 @@ namespace SrWeave {
     //     first frame that wants 3D, so the first woven frame never follows a scanout or a HW
     //     cursor), a rise that was cancelled (no flapping under a fast toggle) and a lost helper
     //     being respawned.
-    //   - VRR: the same, but released only max(lensOffDelayMs, vrrHoldMs) after the last want.
+    //   - VRR: the same, but released only max(lensOffDelayMs, vrrHoldMs) after the last want;
+    //     never engaged under policy.vrrIn3D (VRR stays as configured, §5.6).
     SGateSet    gatesFor(bool weaving, bool lensOnRequested, std::optional<int64_t> msSinceWant, const SWeavePolicy& policy);
     const char* gatesName(const SGateSet& gates); // "none", "cursor+scanout+vrr", "vrr"
+
+    // --- frame pacing under VRR in 3D (docs/openxr/13-stereo-sr.md §5.6) ---
+    // A weaving output under VRR presents each content frame as soon as it is ready and re-weaves on
+    // its own only when no frame came for one interval at the minimum weave rate.
+
+    // The minimum weave rate: stereo_sr:vrr_min_hz, raised to the panel's minimum refresh when that
+    // is known (re-weaving slower than the panel refreshes on its own buys nothing) and capped at
+    // the mode's refresh, the fastest the panel can scan out. Non-positive inputs are ignored; the
+    // result is always > 0.
+    double vrrWeaveHz(int64_t configuredHz, double modeHz, std::optional<double> panelMinHz);
+    // the interval at `weaveHz`, in microseconds
+    int64_t vrrWeaveIntervalUs(double weaveHz);
+    // How long to wait before the next re-weave, given when the output last presented a frame (a
+    // content frame or a re-weave): 0 = now. Within `toleranceUs` of the deadline counts as due, so a
+    // timer that fires a hair early does not re-arm for a few microseconds.
+    int64_t vrrReweaveWaitUs(int64_t nowUs, int64_t lastFrameUs, double weaveHz, int64_t toleranceUs = 250);
+    // When a woven frame committed now is on the panel under VRR: scanout starts once its GPU work is
+    // done, `latencyNs` after the commit (measured from earlier commits), but not before one minimum
+    // frame interval (the mode's refresh period) after the last scanout started. `lastPresentNs` 0 =
+    // unknown. CLOCK_MONOTONIC.
+    int64_t vrrTargetPresentNs(int64_t nowNs, int64_t lastPresentNs, int64_t minFrameIntervalNs, int64_t latencyNs);
+    // The commit-to-scanout estimate, updated with one measured sample (an exponential average, 1/8
+    // weight). Samples outside [0, maxNs] are dropped (a frame that was not presented, a clock jump).
+    std::optional<int64_t> vrrUpdateLatencyNs(std::optional<int64_t> estimateNs, int64_t sampleNs, int64_t maxNs);
 
     enum eHelperPhase : uint8_t {
         HELPER_STOPPED = 0, // never spawned
@@ -84,7 +114,8 @@ namespace SrWeave {
       public:
         explicit CWeaveState(const SWeavePolicy& policy = {});
 
-        void setPolicy(const SWeavePolicy& policy);
+        void                setPolicy(const SWeavePolicy& policy);
+        const SWeavePolicy& policy() const;
 
         // --- helper lifecycle ---
         bool shouldSpawn(int64_t nowMs) const;

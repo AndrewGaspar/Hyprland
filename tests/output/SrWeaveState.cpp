@@ -489,3 +489,105 @@ TEST(SrWeaveNotice, DisabledSaysSoOnce) {
     EXPECT_TRUE(s.takeFailureNotice(100));
     EXPECT_FALSE(s.takeFailureNotice(400000));
 }
+
+// --- VRR in 3D (docs/openxr/13-stereo-sr.md §5.6) ------------------------------------------
+
+namespace {
+    constexpr SGateSet CURSORSCANOUT = {.softwareCursor = true, .noScanout = true, .noVRR = false};
+}
+
+TEST(SrWeaveVrrGates, VrrIn3DNeverGatesVrr) {
+    SWeavePolicy p;
+    p.vrrIn3D = true;
+    EXPECT_EQ(gatesFor(false, false, std::nullopt, p), NONE);
+    EXPECT_EQ(gatesFor(true, false, std::nullopt, p), CURSORSCANOUT); // weaving: cursor and scanout only
+    EXPECT_EQ(gatesFor(false, true, std::nullopt, p), CURSORSCANOUT);
+    EXPECT_EQ(gatesFor(false, false, 0, p), CURSORSCANOUT); // the on-delay window
+    EXPECT_EQ(gatesFor(false, false, 1499, p), CURSORSCANOUT);
+    EXPECT_EQ(gatesFor(false, false, 1500, p), NONE); // no 10 s VRR hold
+    EXPECT_STREQ(gatesName(CURSORSCANOUT), "cursor+scanout");
+
+    // the fallback (stereo_sr:vrr_in_3d = false, or VRR off for the monitor) is today's gate set
+    p.vrrIn3D = false;
+    EXPECT_EQ(gatesFor(true, false, std::nullopt, p), ALL);
+    EXPECT_EQ(gatesFor(false, false, 1500, p), VRRONLY);
+    EXPECT_EQ(gatesFor(false, false, 10000, p), NONE);
+}
+
+TEST(SrWeaveVrrGates, ReleaseHasNoVrrDeadline) {
+    SWeavePolicy p;
+    p.vrrIn3D = true;
+    auto s    = readyState(p);
+    EXPECT_TRUE(frames(s, 0, 400, true));
+    EXPECT_EQ(s.gates(399), CURSORSCANOUT);
+    EXPECT_EQ(s.endFrame(true), LENS_CMD_ON);
+    EXPECT_TRUE(frames(s, 400, 1900, false));
+    EXPECT_FALSE(s.beginFrame(1904, false, true));
+    EXPECT_EQ(s.endFrame(false), LENS_CMD_OFF);
+    // the last want was at 384: past the off delay everything is released at once
+    EXPECT_EQ(s.gates(1904), NONE);
+    EXPECT_FALSE(s.nextGateChangeAtMs(1904).has_value());
+
+    // a cancelled rise is released by the off-delay deadline, and nothing after it
+    auto c = readyState(p);
+    EXPECT_FALSE(frames(c, 1000, 1100, true));
+    EXPECT_FALSE(c.beginFrame(1100, false, true));
+    ASSERT_TRUE(c.nextGateChangeAtMs(1100).has_value());
+    EXPECT_EQ(*c.nextGateChangeAtMs(1100), 1096 + 1500);
+    EXPECT_EQ(c.gates(1096 + 1500), NONE);
+    EXPECT_FALSE(c.nextGateChangeAtMs(1096 + 1500).has_value());
+}
+
+TEST(SrWeaveVrr, WeaveRateIsClampedToTheVrrRange) {
+    EXPECT_DOUBLE_EQ(vrrWeaveHz(60, 165.0, std::nullopt), 60.0);
+    EXPECT_DOUBLE_EQ(vrrWeaveHz(60, 60.0, std::nullopt), 60.0);
+    EXPECT_DOUBLE_EQ(vrrWeaveHz(200, 165.0, std::nullopt), 165.0); // never above the mode
+    EXPECT_DOUBLE_EQ(vrrWeaveHz(30, 165.0, 48.0), 48.0);           // never below the panel's minimum refresh
+    EXPECT_DOUBLE_EQ(vrrWeaveHz(30, 165.0, std::nullopt), 30.0);   // range unknown: the mode alone caps it
+    EXPECT_DOUBLE_EQ(vrrWeaveHz(30, 40.0, 48.0), 40.0);            // a mode below the range minimum: the mode wins
+    EXPECT_DOUBLE_EQ(vrrWeaveHz(0, 0.0, std::nullopt), 60.0);      // nothing known
+    EXPECT_GT(vrrWeaveHz(1, 0.5, std::nullopt), 0.0);
+    EXPECT_EQ(vrrWeaveIntervalUs(60.0), 16667);
+    EXPECT_EQ(vrrWeaveIntervalUs(30.0), 33333);
+}
+
+TEST(SrWeaveVrr, ReweaveDeadlineFollowsTheLastFrame) {
+    // the last frame (content or re-weave) at 1 s; at 60 Hz the next re-weave is due 16.667 ms later
+    const int64_t LAST = 1'000'000;
+    EXPECT_EQ(vrrReweaveWaitUs(LAST, LAST, 60.0), 16667);
+    EXPECT_EQ(vrrReweaveWaitUs(LAST + 10'000, LAST, 60.0), 6667);
+    EXPECT_EQ(vrrReweaveWaitUs(LAST + 16'500, LAST, 60.0), 0); // within the tolerance: due
+    EXPECT_EQ(vrrReweaveWaitUs(LAST + 40'000, LAST, 60.0), 0); // overdue
+    // a content frame at +10 ms moves the deadline: the timer that fires at +16.7 ms re-arms
+    EXPECT_EQ(vrrReweaveWaitUs(LAST + 16'667, LAST + 10'000, 60.0), 10'000);
+    EXPECT_EQ(vrrReweaveWaitUs(LAST, LAST, 30.0, 0), 33333);
+}
+
+TEST(SrWeaveVrr, TargetIsTheCommitPlusItsLatencyAfterTheMinimumInterval) {
+    constexpr int64_t MS   = 1'000'000;
+    constexpr int64_t P165 = 6'060'606; // the minimum frame interval at 165 Hz
+    // idle for a while (a 60 Hz re-weave): scanout starts once the GPU is done
+    EXPECT_EQ(vrrTargetPresentNs(100 * MS, 84 * MS, P165, 2 * MS), 102 * MS);
+    // a content frame right after a scanout: the panel cannot start the next one sooner
+    EXPECT_EQ(vrrTargetPresentNs(100 * MS, 99 * MS, P165, 2 * MS), 99 * MS + P165);
+    // nothing presented yet, or no estimate yet
+    EXPECT_EQ(vrrTargetPresentNs(100 * MS, 0, P165, 2 * MS), 102 * MS);
+    EXPECT_EQ(vrrTargetPresentNs(100 * MS, 50 * MS, P165, 0), 100 * MS);
+    EXPECT_EQ(vrrTargetPresentNs(100 * MS, 50 * MS, P165, -5), 100 * MS);
+}
+
+TEST(SrWeaveVrr, LatencyEstimateAveragesAndDropsOutliers) {
+    constexpr int64_t MAX = 50'000'000;
+    auto              e   = vrrUpdateLatencyNs(std::nullopt, 2'000'000, MAX);
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(*e, 2'000'000); // the first sample is the estimate
+    e = vrrUpdateLatencyNs(e, 2'800'000, MAX);
+    EXPECT_EQ(*e, 2'100'000); // then 1/8 of each new sample
+    EXPECT_EQ(*vrrUpdateLatencyNs(e, -1, MAX), 2'100'000);
+    EXPECT_EQ(*vrrUpdateLatencyNs(e, MAX + 1, MAX), 2'100'000);
+    EXPECT_FALSE(vrrUpdateLatencyNs(std::nullopt, -1, MAX).has_value());
+    for (int i = 0; i < 64; ++i) {
+        e = vrrUpdateLatencyNs(e, 3'000'000, MAX);
+    }
+    EXPECT_NEAR(static_cast<double>(*e), 3'000'000.0, 10'000.0);
+}
