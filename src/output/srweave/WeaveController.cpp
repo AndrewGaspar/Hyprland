@@ -5,9 +5,11 @@
 #include "../../Compositor.hpp"
 #include "../../config/ConfigValue.hpp"
 #include "../../debug/log/Logger.hpp"
+#include "../../helpers/realtime/Realtime.hpp"
 #include "../../helpers/time/Time.hpp"
 #include "../../managers/eventLoop/EventLoopManager.hpp"
 #include "../../managers/eventLoop/EventLoopTimer.hpp"
+#include "../../managers/SchedulingManager.hpp"
 #include "../../render/Renderer.hpp"
 #include "../../render/Texture.hpp"
 
@@ -250,7 +252,13 @@ void CWeaveController::spawn() {
 
     // the compositor is the only process that may let a helper drive the lens
     std::vector<std::string> args = {PATH, "--fd", "3", "--render-node", NODE, "--allow-lens"};
-    std::vector<char*>       argv;
+    // misc:realtime_scheduling governs the helper's weave thread too. Passed only when it is not the
+    // helper's own default (2), so a stereo_sr:helper older than the flag still starts.
+    if (const int RT = Scheduling::mgr()->mode(); RT != 2) {
+        args.emplace_back("--realtime");
+        args.emplace_back(std::to_string(RT));
+    }
+    std::vector<char*> argv;
     argv.reserve(args.size() + 1);
     for (auto& a : args) {
         argv.push_back(a.data());
@@ -746,12 +754,15 @@ std::string CWeaveController::describe(bool json) const {
     const char* HELPER = phaseName(m_state.phase());
     const char* REMOTE = stateName(m_status.state);
     const char* LENS   = lensName(m_status.lens);
+    // the helper's weave thread is its main thread: read its scheduling live (docs/openxr/14-realtime-scheduling.md)
+    const std::string SCHED = m_pid > 0 ? Realtime::describeLive(m_pid) : "none";
     if (json)
         return std::format("\n    \"srHelper\": \"{}\",\n    \"srHelperPid\": {},\n    \"srHelperState\": \"{}\",\n    \"srWeaving\": {},\n    \"srLensRequested\": {},\n    "
-                           "\"srLens\": \"{}\",\n    \"srTracking\": {},\n    \"srPane\": \"{}x{}\",\n    \"srPanel\": \"{}x{}\",\n    \"srLosses\": {},",
+                           "\"srLens\": \"{}\",\n    \"srTracking\": {},\n    \"srPane\": \"{}x{}\",\n    \"srPanel\": \"{}x{}\",\n    \"srLosses\": {},\n    "
+                           "\"srHelperSched\": \"{}\",",
                            HELPER, m_pid, REMOTE, m_state.weaving() ? "true" : "false", m_state.lensOnRequested() ? "true" : "false", LENS, m_status.tracking, m_pane.width,
-                           m_pane.height, m_status.panelWidth, m_status.panelHeight, m_state.consecutiveLosses());
-    return std::format("\n\tsr: helper {} (pid {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, losses {}{}", HELPER, m_pid, REMOTE,
+                           m_pane.height, m_status.panelWidth, m_status.panelHeight, m_state.consecutiveLosses(), SCHED);
+    return std::format("\n\tsr: helper {} (pid {}, {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, losses {}{}", HELPER, m_pid, REMOTE, SCHED,
                        m_state.weaving() ? "yes" : "no", m_state.lensOnRequested() ? "on" : "off", LENS, m_pane.width, m_pane.height, m_status.panelWidth, m_status.panelHeight,
                        m_state.consecutiveLosses(), m_lastLoss.empty() ? "" : std::format(" (last: {})", m_lastLoss));
 }

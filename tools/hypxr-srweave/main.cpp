@@ -1,6 +1,6 @@
 // hypxr-srweave: the compositor's out-of-process LeiaSR weave helper (docs/openxr/13-stereo-sr.md).
 //
-//   hypxr-srweave --fd N --render-node /dev/dri/renderD129 [--allow-lens] [--simulated-viewer x,y,z,ipd] [--verbose]
+//   hypxr-srweave --fd N --render-node /dev/dri/renderD129 [--allow-lens] [--simulated-viewer x,y,z,ipd] [--realtime 0|1|2] [--verbose]
 //
 // The compositor spawns it with one end of a SOCK_SEQPACKET socketpair as fd N. Without
 // --allow-lens the helper never creates a lens handle, so it cannot change the panel's 2D/3D state.
@@ -24,11 +24,13 @@
 using namespace SrWeave;
 
 static void usage() {
-    std::cerr << "usage: hypxr-srweave --fd N --render-node PATH [--allow-lens] [--simulated-viewer x,y,z,ipd] [--verbose]\n"
+    std::cerr << "usage: hypxr-srweave --fd N --render-node PATH [--allow-lens] [--simulated-viewer x,y,z,ipd] [--realtime 0|1|2] [--verbose]\n"
                  "  --fd N              the SOCK_SEQPACKET socket inherited from the compositor\n"
                  "  --render-node PATH  the compositor's render node; the helper uses only this GPU\n"
                  "  --allow-lens        let the compositor switch the panel's lens (SET_LENS)\n"
                  "  --simulated-viewer  weave for fixed eyes instead of the tracker: head centre x,y,z and IPD, mm\n"
+                 "  --realtime 0|1|2    weave thread scheduling, as misc:realtime_scheduling: off, nice -15, realtime (default 2;\n"
+                 "                      1 and 2 also ask for a high-priority GPU queue)\n"
                  "  --verbose           runtime debug logs\n";
 }
 
@@ -78,7 +80,17 @@ int main(int argc, char** argv) {
             opts.allowLens = true;
         else if (ARG == "--verbose")
             opts.verbose = true;
-        else if (ARG == "--simulated-viewer" && HASNEXT) {
+        else if (ARG == "--realtime" && HASNEXT) {
+            const auto V    = ARGS[++i];
+            int        mode = -1;
+            std::from_chars(V.data(), V.data() + V.size(), mode);
+            const auto M = Realtime::modeFromInt(mode);
+            if (!M) {
+                usage();
+                return 64;
+            }
+            opts.realtime = *M;
+        } else if (ARG == "--simulated-viewer" && HASNEXT) {
             const auto V = parseFloats(ARGS[++i], 4);
             if (!V) {
                 usage();

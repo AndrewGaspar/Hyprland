@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <bit>
 #include <format>
+#include <optional>
 #include <utility>
 
 using namespace SrWeave;
@@ -51,7 +52,17 @@ CVulkanContext::~CVulkanContext() {
         vkDestroyInstance(m_instance, nullptr);
 }
 
-std::string CVulkanContext::init(const Gpu::SRenderNode& node) {
+static const char* globalPriorityName(VkQueueGlobalPriorityKHR p) {
+    switch (p) {
+        case VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR: return "low";
+        case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR: return "medium";
+        case VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR: return "high";
+        case VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR: return "realtime";
+        default: return "?";
+    }
+}
+
+std::string CVulkanContext::init(const Gpu::SRenderNode& node, bool queuePriority) {
     VkApplicationInfo app{
         .sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName   = "hypxr-srweave",
@@ -70,6 +81,7 @@ std::string CVulkanContext::init(const Gpu::SRenderNode& node) {
     vkEnumeratePhysicalDevices(m_instance, &count, devices.data());
 
     std::string seen;
+    const char* priorityExt = nullptr; // VK_KHR_global_priority, else the EXT it was promoted from
     for (auto* pd : devices) {
         uint32_t extCount = 0;
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCount, nullptr);
@@ -92,6 +104,11 @@ std::string CVulkanContext::init(const Gpu::SRenderNode& node) {
             if (!hasExtension(exts, ext))
                 return std::format("{} lacks {}", props.properties.deviceName, ext);
         }
+
+        if (hasExtension(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
+            priorityExt = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
+        else if (hasExtension(exts, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME))
+            priorityExt = VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME;
 
         m_physical   = pd;
         m_deviceName = props.properties.deviceName;
@@ -117,17 +134,57 @@ std::string CVulkanContext::init(const Gpu::SRenderNode& node) {
     if (!found)
         return "no graphics queue family";
 
-    const float             PRIORITY = 1.F;
-    VkDeviceQueueCreateInfo qci{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = m_queueFamily, .queueCount = 1, .pQueuePriorities = &PRIORITY};
-    VkDeviceCreateInfo      dci{
-        .sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .queueCreateInfoCount    = 1,
-        .pQueueCreateInfos       = &qci,
-        .enabledExtensionCount   = sc<uint32_t>(REQUIRED_DEVICE_EXTENSIONS.size()),
-        .ppEnabledExtensionNames = REQUIRED_DEVICE_EXTENSIONS.data(),
+    // The weaver submits on this queue too (SrWeaverCreateInfoVulkan.graphicsQueue), so its priority
+    // covers the whole weave. Ask for the highest global priority first and step down: drivers refuse
+    // above medium without privilege (amdgpu: CAP_SYS_NICE or DRM master) with NOT_PERMITTED, some
+    // with INITIALIZATION_FAILED. Vendor-neutral: only the Vulkan result decides.
+    std::vector<const char*> extensions(REQUIRED_DEVICE_EXTENSIONS.begin(), REQUIRED_DEVICE_EXTENSIONS.end());
+    if (priorityExt && queuePriority)
+        extensions.push_back(priorityExt);
+    std::vector<VkQueueGlobalPriorityKHR> ladder;
+    if (priorityExt && queuePriority)
+        ladder = {VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR, VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR};
+
+    std::string refused;
+    auto        createDevice = [&](std::optional<VkQueueGlobalPriorityKHR> prio) -> VkResult {
+        const float                              PRIORITY = 1.F;
+        VkDeviceQueueGlobalPriorityCreateInfoKHR gp{.sType          = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+                                                    .globalPriority = prio.value_or(VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR)};
+        VkDeviceQueueCreateInfo                  qci{
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .pNext = prio ? &gp : nullptr, .queueFamilyIndex = m_queueFamily, .queueCount = 1, .pQueuePriorities = &PRIORITY};
+        VkDeviceCreateInfo dci{
+            .sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount    = 1,
+            .pQueueCreateInfos       = &qci,
+            .enabledExtensionCount   = sc<uint32_t>(prio ? extensions.size() : REQUIRED_DEVICE_EXTENSIONS.size()),
+            .ppEnabledExtensionNames = prio ? extensions.data() : REQUIRED_DEVICE_EXTENSIONS.data(),
+        };
+        return vkCreateDevice(m_physical, &dci, nullptr, &m_device);
     };
-    if (auto res = vkCreateDevice(m_physical, &dci, nullptr, &m_device); res != VK_SUCCESS)
-        return std::format("vkCreateDevice failed ({})", sc<int>(res));
+
+    VkResult res = VK_ERROR_INITIALIZATION_FAILED;
+    for (const auto PRIO : ladder) {
+        res = createDevice(PRIO);
+        if (res == VK_SUCCESS) {
+            m_queuePriority = std::format("{} (granted via {})", globalPriorityName(PRIO), priorityExt);
+            break;
+        }
+        m_device = VK_NULL_HANDLE;
+        refused += std::format("{}{}: {}", refused.empty() ? "" : ", ", globalPriorityName(PRIO),
+                               res == VK_ERROR_NOT_PERMITTED_KHR ? "not permitted" : std::format("VkResult {}", sc<int>(res)));
+        if (res != VK_ERROR_NOT_PERMITTED_KHR && res != VK_ERROR_INITIALIZATION_FAILED)
+            break; // anything else is not about the priority: the default attempt below reports it
+    }
+    if (!m_device) {
+        if (auto res2 = createDevice(std::nullopt); res2 != VK_SUCCESS)
+            return std::format("vkCreateDevice failed ({})", sc<int>(res2));
+        if (!queuePriority)
+            m_queuePriority = "medium (default; not requested)";
+        else if (!priorityExt)
+            m_queuePriority = "medium (default; the driver has no VK_KHR/EXT_global_priority)";
+        else
+            m_queuePriority = std::format("medium (default; refused {})", refused);
+    }
     vkGetDeviceQueue(m_device, m_queueFamily, 0, &m_queue);
 
     VkCommandPoolCreateInfo pci{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = m_queueFamily};

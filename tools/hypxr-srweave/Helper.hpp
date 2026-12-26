@@ -5,6 +5,7 @@
 
 #include "GpuSelect.hpp"
 #include "Protocol.hpp"
+#include "RealtimePolicy.hpp"
 #include "SrSession.hpp"
 #include "VulkanContext.hpp"
 
@@ -23,6 +24,7 @@ namespace SrWeave {
         Gpu::SRenderNode                                     renderNode;
         bool                                                 allowLens = false;
         bool                                                 verbose   = false;
+        Realtime::eMode                                      realtime  = Realtime::MODE_REALTIME; // --realtime (misc:realtime_scheduling)
         std::optional<std::pair<Proto::SVec3, Proto::SVec3>> simulatedViewer;
     };
 

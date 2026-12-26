@@ -23,7 +23,9 @@ namespace SrWeave {
         CVulkanContext& operator=(const CVulkanContext&) = delete;
 
         // "" on success. Picks the physical device whose DRM render node is `node` and nothing else.
-        std::string init(const Gpu::SRenderNode& node);
+        // With `queuePriority`, asks for the highest global queue priority the driver grants
+        // (docs/openxr/13-stereo-sr.md §15).
+        std::string init(const Gpu::SRenderNode& node, bool queuePriority = true);
 
         // The modifiers this device can import a `fourcc` dma-buf with, for `usage`, at w x h.
         std::vector<uint64_t> supportedModifiers(VkFormat format, VkFormatFeatureFlags features, VkImageUsageFlags usage, uint32_t width, uint32_t height) const;
@@ -42,6 +44,8 @@ namespace SrWeave {
         std::string                    m_driverName   = "";
         bool                           m_syncFdImport = false;
         bool                           m_syncFdExport = false;
+        // the global priority the queue was created with, and why ("high (granted via ...)", ...)
+        std::string                    m_queuePriority = "medium (default)";
 
         PFN_vkGetMemoryFdPropertiesKHR m_getMemoryFdProperties = nullptr;
         PFN_vkImportSemaphoreFdKHR     m_importSemaphoreFd     = nullptr;

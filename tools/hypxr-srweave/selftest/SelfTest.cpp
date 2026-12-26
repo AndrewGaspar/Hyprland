@@ -9,6 +9,7 @@
 #include "GpuSelect.hpp"
 #include "Log.hpp"
 #include "Protocol.hpp"
+#include "Realtime.hpp"
 #include "Transport.hpp"
 
 #include <cairo.h>
@@ -57,6 +58,7 @@ struct SOptions {
     bool        verbose    = false;
     std::string viewer     = "0,0,700,63";
     std::string tag        = "";
+    int         realtime   = -1; // --realtime for the helper; -1 = the helper's default
 };
 
 // --- small RAII over the C libraries ---------------------------------------------------------
@@ -126,7 +128,7 @@ static bool parseSize(std::string_view s, uint32_t& w, uint32_t& h) {
 
 static void usage() {
     Log::line("usage: hypxr-srweave-selftest [--out DIR] [--render-node PATH] [--input WxH] [--frames N] [--linear] [--tracked] [--viewer x,y,z,ipd] [--lens] [--tag NAME] "
-              "[--helper PATH] [--verbose]");
+              "[--helper PATH] [--realtime 0|1|2] [--verbose]");
 }
 
 // --- the pattern ----------------------------------------------------------------------------
@@ -446,7 +448,10 @@ int main(int argc, char** argv) {
             opt.tracked = true;
         else if (A == "--verbose")
             opt.verbose = true;
-        else {
+        else if (A == "--realtime" && NEXT) {
+            const auto V = ARGS[++i];
+            std::from_chars(V.data(), V.data() + V.size(), opt.realtime);
+        } else {
             usage();
             return 64;
         }
@@ -508,6 +513,10 @@ int main(int argc, char** argv) {
         hargs.emplace_back("--allow-lens");
     if (opt.verbose)
         hargs.emplace_back("--verbose");
+    if (opt.realtime >= 0) {
+        hargs.emplace_back("--realtime");
+        hargs.push_back(std::to_string(opt.realtime));
+    }
 
     SChild child;
     child.pid = fork();
@@ -676,6 +685,9 @@ int main(int argc, char** argv) {
         s.pump(0);
     }
 
+    // the weave thread's scheduling, read live while it still weaves (docs/openxr/14-realtime-scheduling.md)
+    const auto HELPERSCHED = Realtime::describeLive(child.pid);
+
     // the NVIDIA guard, while the helper still has everything open
     const auto  HELPERHITS = nvidiaTouches(child.pid, NVNODES);
     const auto  SELFHITS   = nvidiaTouches(getpid(), NVNODES);
@@ -707,6 +719,18 @@ int main(int argc, char** argv) {
         s.pump(100);
     }
 
+    // what the helper says it obtained: the GPU queue priority and its realtime line(s)
+    std::string gpuPriority = "(not logged)", rtLines;
+    {
+        std::ifstream log(HELPERLOG);
+        for (std::string line; std::getline(log, line);) {
+            if (const auto AT = line.find("GPU queue priority: "); AT != std::string::npos)
+                gpuPriority = line.substr(AT + 20);
+            else if (line.contains("realtime: sr weave") || line.contains("DEMOTED"))
+                rtLines += "  helper " + line + "\n";
+        }
+    }
+
     const auto  R = percentiles(rtt), GP = percentiles(gpu), C = percentiles(cpu), H = percentiles(horizon);
     std::string report;
     report += std::format("config: input {}x{} mod {:#018x}, output {}x{} mod {:#018x}, viewer {}, frames {}\n", INW, INH, input.modifier, OUTW, OUTH, outputs[0].modifier,
@@ -714,6 +738,9 @@ int main(int argc, char** argv) {
     report += std::format("helper: {} {} on {}, runtime {}, caps {:#x} (target_time={} late_latch={} sync_import={} sync_export={} lens={})\n", s.status.productCode,
                           s.status.connector, node.path, s.status.runtimeVersion, s.status.caps, (s.status.caps & CAP_TARGET_TIME) != 0, (s.status.caps & CAP_LATE_LATCH) != 0,
                           (s.status.caps & CAP_SYNC_FD_IMPORT) != 0, (s.status.caps & CAP_SYNC_FD_EXPORT) != 0, (s.status.caps & CAP_LENS) != 0);
+    report += std::format("helper scheduling: weave thread {} (--realtime {}); GPU queue priority {}\n", HELPERSCHED,
+                          opt.realtime < 0 ? std::string{"default"} : std::to_string(opt.realtime), gpuPriority);
+    report += rtLines;
     report += std::format("frames ok {} failed {} without-release-fence {} non-simulated-tracking {}\n", rtt.size(), failures, fenceMissing, mixedTracking);
     report += std::format("send->WEAVE_DONE us p50 {:.0f} p95 {:.0f} max {:.0f}\n", R.p50, R.p95, R.max);
     report += std::format("send->release-fence us p50 {:.0f} p95 {:.0f} max {:.0f}\n", GP.p50, GP.p95, GP.max);
