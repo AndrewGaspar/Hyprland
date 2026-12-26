@@ -491,18 +491,19 @@ TEST(SrWeaveTransport, TooManyFdsAreRefusedAndClosed) {
 }
 
 TEST(SrWeaveProtocol, RevisionNegotiation) {
-    // this build speaks revisions 1..2 within wire major 1
+    // this build speaks revisions 1..3 within wire major 1
     EXPECT_EQ(VERSION, 1);
-    EXPECT_EQ(REVISION, 2);
+    EXPECT_EQ(REVISION, 3);
     const SHello DEFAULT;
     EXPECT_EQ(DEFAULT.protoMin, 1);
     EXPECT_EQ(DEFAULT.protoMax, REVISION);
 
-    EXPECT_EQ(negotiateRevision(1, 2), 2); // this compositor with this helper
+    EXPECT_EQ(negotiateRevision(1, 3), 3); // this compositor with this helper
+    EXPECT_EQ(negotiateRevision(1, 2), 2); // a revision-2 compositor: no SET_ACT, no ACT_STATE
     EXPECT_EQ(negotiateRevision(1, 1), 1); // a revision-1 compositor: no re-weave flag
-    EXPECT_EQ(negotiateRevision(1, 7), 2); // a newer compositor: the highest both speak
+    EXPECT_EQ(negotiateRevision(1, 7), 3); // a newer compositor: the highest both speak
     EXPECT_EQ(negotiateRevision(2, 2), 2);
-    EXPECT_EQ(negotiateRevision(3, 7), 0); // nothing in common: refused
+    EXPECT_EQ(negotiateRevision(4, 7), 0); // nothing in common: refused
     EXPECT_EQ(negotiateRevision(0, 0), 0);
     EXPECT_EQ(negotiateRevision(2, 1), 0); // an empty range
 }
@@ -528,4 +529,46 @@ TEST(SrWeaveProtocol, ReweaveFlagRoundTrips) {
     dec = decode(enc->bytes, {});
     ASSERT_TRUE(dec.has_value()) << dec.error().what;
     EXPECT_EQ(std::get<SWeave>(dec->msg).flags, sc<uint32_t>(WEAVE_INPUT_UNCHANGED));
+}
+
+TEST(SrWeaveProtocol, ActMessagesRoundTrip) {
+    const SSetAct SET{.mask = ACT_MODE | ACT_DYNAMIC, .mode = ACT_MODE_STATIC, .staticFactor = 0.F, .dynamicFactor = 0.125F};
+    EXPECT_EQ(roundTrip<SSetAct>(SET), SET);
+    const SActState STATE{
+        .known         = ACT_MODE | ACT_STATIC | ACT_DYNAMIC,
+        .refused       = ACT_STATIC,
+        .mode          = ACT_MODE_STATIC,
+        .staticFactor  = 0.1F,
+        .dynamicFactor = 0.125F,
+        .ownMode       = ACT_MODE_DYNAMIC,
+        .ownStatic     = 0.025F,
+        .ownDynamic    = 0.01F,
+    };
+    EXPECT_EQ(roundTrip<SActState>(STATE), STATE);
+
+    // new message types rather than longer old ones: a revision-2 peer's packets still decode, and a
+    // revision-2 build would skip these as unknown (UnknownTypeIsSkippedAndItsFdsClosed)
+    EXPECT_EQ(MSG_SET_ACT, 12);
+    EXPECT_EQ(MSG_ACT_STATE, 13);
+    auto enc = encode(SET, 0);
+    ASSERT_TRUE(enc.has_value());
+    EXPECT_EQ(enc->bytes.size(), HEADER_SIZE + 16);
+    enc = encode(STATE, 0);
+    ASSERT_TRUE(enc.has_value());
+    EXPECT_EQ(enc->bytes.size(), HEADER_SIZE + 32);
+}
+
+TEST(SrWeaveProtocol, OlderMessagesKeepTheirRevision2Layout) {
+    // what a revision-2 peer sends and expects, byte for byte in length: growing one of these would
+    // make its packets "truncated" here, which is a lost helper
+    const auto SIZE = [](const auto& m) {
+        const auto ENC = encode(m, 0);
+        return ENC ? ENC->bytes.size() - HEADER_SIZE : 0;
+    };
+    EXPECT_EQ(SIZE(SHello{}), 10u);
+    EXPECT_EQ(SIZE(SStatus{}), 94u);
+    EXPECT_EQ(SIZE(SWeave{}), 40u);
+    EXPECT_EQ(SIZE(SWeaveDone{}), 30u);
+    EXPECT_EQ(SIZE(SSetLens{}), 2u);
+    EXPECT_EQ(SIZE(SSetParams{}), 42u);
 }

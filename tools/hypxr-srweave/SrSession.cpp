@@ -312,6 +312,42 @@ void CSrSession::setTarget(uint64_t targetPresentNs) {
     srWeaverSetLatency(m_weaver, HORIZON_US);
 }
 
+std::string CSrSession::getMode(uint32_t& mode) {
+    if (!m_weaver)
+        return "no weaver";
+    SrACTMode sr = SR_ACT_MODE_OFF;
+    if (auto r = srWeaverGetACTMode(m_weaver, &sr); SR_FAILED(r))
+        return std::format("srWeaverGetACTMode: {}", srResultString(r));
+    mode = sc<uint32_t>(sr);
+    return "";
+}
+
+std::string CSrSession::setMode(uint32_t mode) {
+    if (!m_weaver)
+        return "no weaver";
+    if (auto r = srWeaverSetACTMode(m_weaver, sc<SrACTMode>(mode)); SR_FAILED(r))
+        return std::format("srWeaverSetACTMode: {}", srResultString(r));
+    return "";
+}
+
+std::string CSrSession::getFactor(eActFactor which, float& factor) {
+    if (!m_weaver)
+        return "no weaver";
+    const bool STATIC = which == ACT_FACTOR_STATIC;
+    if (auto r = STATIC ? srWeaverGetCrosstalkStaticFactor(m_weaver, &factor) : srWeaverGetCrosstalkDynamicFactor(m_weaver, &factor); SR_FAILED(r))
+        return std::format("{}: {}", STATIC ? "srWeaverGetCrosstalkStaticFactor" : "srWeaverGetCrosstalkDynamicFactor", srResultString(r));
+    return "";
+}
+
+std::string CSrSession::setFactor(eActFactor which, float factor) {
+    if (!m_weaver)
+        return "no weaver";
+    const bool STATIC = which == ACT_FACTOR_STATIC;
+    if (auto r = STATIC ? srWeaverSetCrosstalkStaticFactor(m_weaver, factor) : srWeaverSetCrosstalkDynamicFactor(m_weaver, factor); SR_FAILED(r))
+        return std::format("{}: {}", STATIC ? "srWeaverSetCrosstalkStaticFactor" : "srWeaverSetCrosstalkDynamicFactor", srResultString(r));
+    return "";
+}
+
 uint16_t CSrSession::trackingState() const {
     if (!m_weaver)
         return Proto::TRACKING_UNKNOWN;

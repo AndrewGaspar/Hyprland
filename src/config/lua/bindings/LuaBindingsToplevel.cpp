@@ -280,6 +280,7 @@ static constexpr std::array LUA_CONFIG_FEATURES = {
     "stereo_sr_present",   // stereo_sr:present_wait_us + stereo_sr:reweave, same-frame present (§13.7)
     "stereo_sr_vrr",       // stereo_sr:vrr_in_3d + stereo_sr:vrr_min_hz, VRR while weaving (§5.6)
     "stereo_sr_predict",   // stereo_sr:predict_offset_us, the eye-prediction offset (§5.7)
+    "stereo_sr_act",       // stereo_sr:act_mode + act_static + act_dynamic, anti-crosstalk (§5.8)
     "realtime_scheduling", // misc:realtime_scheduling (docs/openxr/14-realtime-scheduling.md)
 };
 

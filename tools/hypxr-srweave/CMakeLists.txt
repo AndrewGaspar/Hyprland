@@ -19,6 +19,7 @@ pkg_check_modules(srweave_rt_deps QUIET IMPORTED_TARGET gio-2.0)
 if(srweave_deps_FOUND)
   add_executable(hypxr-srweave-fake
       fake/FakeHelper.cpp
+      ${CMAKE_SOURCE_DIR}/src/output/srweave/ActControl.cpp
       ${CMAKE_SOURCE_DIR}/src/output/srweave/Protocol.cpp
       ${CMAKE_SOURCE_DIR}/src/output/srweave/Transport.cpp)
   target_include_directories(hypxr-srweave-fake PRIVATE ${CMAKE_SOURCE_DIR}/src/output/srweave)
@@ -45,6 +46,7 @@ set(SRWEAVE_REALTIME_SOURCES
 
 add_executable(hypxr-srweave
     main.cpp
+    ${CMAKE_SOURCE_DIR}/src/output/srweave/ActControl.cpp
     GpuSelect.cpp
     Helper.cpp
     Log.cpp

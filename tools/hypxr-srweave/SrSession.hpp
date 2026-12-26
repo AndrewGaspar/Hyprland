@@ -6,6 +6,7 @@
 // SR callbacks arrive on runtime threads; they only set atomics and poke an eventfd that the
 // helper's single-threaded loop polls.
 
+#include "ActControl.hpp"
 #include "Protocol.hpp"
 
 #include <sr/sr.h>
@@ -23,10 +24,10 @@ namespace SrWeave {
 
     std::string srResultString(SrResult r);
 
-    class CSrSession {
+    class CSrSession : public IActBackend {
       public:
         CSrSession() = default;
-        ~CSrSession();
+        ~CSrSession() override;
 
         CSrSession(const CSrSession&)            = delete;
         CSrSession& operator=(const CSrSession&) = delete;
@@ -56,8 +57,14 @@ namespace SrWeave {
         // the prediction target for the next weave, from a CLOCK_MONOTONIC instant (0 = leave as is)
         void     setTarget(uint64_t targetPresentNs);
 
-        uint16_t trackingState() const;
-        uint32_t horizonUs() const;
+        // the weaver's anti-crosstalk settings, for CActControl; "" on success
+        std::string getMode(uint32_t& mode) override;
+        std::string setMode(uint32_t mode) override;
+        std::string getFactor(eActFactor which, float& factor) override;
+        std::string setFactor(eActFactor which, float factor) override;
+
+        uint16_t    trackingState() const;
+        uint32_t    horizonUs() const;
 
         // readable when an SR event arrived; drain() returns true if lens or display state changed
         int        eventFd() const;

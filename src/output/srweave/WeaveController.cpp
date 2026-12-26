@@ -1,4 +1,5 @@
 #include "WeaveController.hpp"
+#include "ActControl.hpp"
 #include "Transport.hpp"
 
 #include "../Monitor.hpp"
@@ -107,6 +108,14 @@ static CFileDescriptor mergeFences(CFileDescriptor&& a, CFileDescriptor&& b) {
     if (ioctl(a.get(), SYNC_IOC_MERGE, &data) < 0)
         return std::move(b);
     return CFileDescriptor{data.fence};
+}
+
+// read per use, so a live change is in the very next weave
+static SSetAct configuredAct() {
+    static auto PMODE    = CConfigValue<Config::INTEGER>("stereo_sr:act_mode");
+    static auto PSTATIC  = CConfigValue<Config::FLOAT>("stereo_sr:act_static");
+    static auto PDYNAMIC = CConfigValue<Config::FLOAT>("stereo_sr:act_dynamic");
+    return actRequest(*PMODE, *PSTATIC, *PDYNAMIC);
 }
 
 static int64_t nowUs() {
@@ -376,6 +385,8 @@ void CWeaveController::lost(const std::string& reason) {
     releaseRings(false);
     teardownProcess();
     m_status     = {};
+    m_actSent    = {};
+    m_actState   = std::nullopt;
     m_frameWeave = 0;
     m_sentUs.clear();
 
@@ -463,6 +474,8 @@ void CWeaveController::handle(SDecoded& msg) {
                 onImportResult(m);
             else if constexpr (std::is_same_v<T, SWeaveDone>)
                 onWeaveDone(m);
+            else if constexpr (std::is_same_v<T, SActState>)
+                onActState(m);
             // FORMATS: informational; the allocator picks modifiers and a failed import falls back to LINEAR
         },
         msg.msg);
@@ -497,6 +510,21 @@ void CWeaveController::onStatus(const SStatus& st) {
         // the panel went away under a running helper: 2D, rings kept for when it is back
         LOG(Log::WARN, "{}: helper reports the SR display is gone ({})", tag(), st.message);
     }
+}
+
+void CWeaveController::onActState(const SActState& st) {
+    m_actState = st;
+}
+
+void CWeaveController::syncAct() {
+    // an older helper keeps the runtime's own values; hyprctl monitors says so
+    if (m_status.protocol < 3)
+        return;
+    const auto WANT = configuredAct();
+    // not sent (a full socket): m_actSent stays, and the next weave tries again
+    if (WANT == m_actSent || !send(WANT))
+        return;
+    m_actSent = WANT;
 }
 
 // --- rings ---------------------------------------------------------------------------------
@@ -826,6 +854,9 @@ void CWeaveController::submit(const SFrameSlots& slots, CFileDescriptor&& acquir
     auto&      out       = m_outputs[slots.outputIdx];
     const bool SAMEFRAME = m_gpuWait && m_state.presentWaitUs(m_presentWaitBudget) > 0;
 
+    // ahead of the WEAVE on the same ordered socket: this weave already uses it
+    syncAct();
+
     SWeave     w{
         .frameId         = ++m_frameCounter,
         .inputId         = in.id,
@@ -1118,21 +1149,22 @@ std::string CWeaveController::describe(bool json) const {
     const char*   PACING    = m_vrrPacing ? "vrr" : "vblank";
     const double  MINHZ     = vrrMinHz();
     const int64_t LATENCYUS = m_vrrLatencyNs.value_or(0) / 1000;
+    const auto    ACT       = describeAct(configuredAct(), m_actState, m_status.protocol >= 3, json);
     if (json)
         return std::format(
             "\n    \"srHelper\": \"{}\",\n    \"srHelperPid\": {},\n    \"srHelperState\": \"{}\",\n    \"srWeaving\": {},\n    \"srLensRequested\": {},\n    "
             "\"srLens\": \"{}\",\n    \"srTracking\": {},\n    \"srPane\": \"{}x{}\",\n    \"srPanel\": \"{}x{}\",\n    \"srLosses\": {},\n    \"srGates\": \"{}\",\n    "
             "\"srProtocol\": {},\n    \"srFramesWoven\": {},\n    \"srSameFrame\": {},\n    \"srReweaves\": {},\n    \"srLateStreak\": {},\n    "
             "\"srRttUs\": {},\n    \"srHelperSched\": \"{}\",\n    \"srPacing\": \"{}\",\n    \"srVrrMinHz\": {:.2f},\n    \"srVrrLatencyUs\": {},\n    "
-            "\"srPredictOffsetUs\": {},\n    \"srHorizonUs\": {},",
+            "\"srPredictOffsetUs\": {},\n    \"srHorizonUs\": {},{}",
             HELPER, m_pid, REMOTE, m_state.weaving() ? "true" : "false", m_state.lensOnRequested() ? "true" : "false", LENS, m_status.tracking, m_pane.width, m_pane.height,
             m_status.panelWidth, m_status.panelHeight, m_state.consecutiveLosses(), gatesName(m_gates), m_status.protocol, m_counters.woven, m_counters.sameFrame,
-            m_counters.reweaves, m_state.lateStreak(), m_counters.lastRttUs, SCHED, PACING, MINHZ, LATENCYUS, *POFFSET, m_counters.horizonUs);
+            m_counters.reweaves, m_state.lateStreak(), m_counters.lastRttUs, SCHED, PACING, MINHZ, LATENCYUS, *POFFSET, m_counters.horizonUs, ACT);
     return std::format(
         "\n\tsr: helper {} (pid {}, {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, gates {}, losses {}{}\n\tsr frames: woven {} "
-        "(same frame {}), re-weaves {}, last answer {} us{}, pacing {}\n\tsr prediction: horizon {} us, offset {:+} us",
+        "(same frame {}), re-weaves {}, last answer {} us{}, pacing {}\n\tsr prediction: horizon {} us, offset {:+} us{}",
         HELPER, m_pid, REMOTE, SCHED, m_state.weaving() ? "yes" : "no", m_state.lensOnRequested() ? "on" : "off", LENS, m_pane.width, m_pane.height, m_status.panelWidth,
         m_status.panelHeight, gatesName(m_gates), m_state.consecutiveLosses(), m_lastLoss.empty() ? "" : std::format(" (last: {})", m_lastLoss), m_counters.woven,
         m_counters.sameFrame, m_counters.reweaves, m_counters.lastRttUs, m_state.lateStreak() > 0 ? std::format(", {} late in a row", m_state.lateStreak()) : "",
-        m_vrrPacing ? std::format("vrr (re-weave at {:.0f} Hz or more, commit to scanout {} us)", MINHZ, LATENCYUS) : std::string{PACING}, m_counters.horizonUs, *POFFSET);
+        m_vrrPacing ? std::format("vrr (re-weave at {:.0f} Hz or more, commit to scanout {} us)", MINHZ, LATENCYUS) : std::string{PACING}, m_counters.horizonUs, *POFFSET, ACT);
 }

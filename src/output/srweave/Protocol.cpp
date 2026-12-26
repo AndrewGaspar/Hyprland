@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <format>
 #include <type_traits>
 
@@ -150,6 +151,10 @@ static uint16_t typeOf(const T& m) {
         return MSG_SET_PARAMS;
     else if constexpr (std::is_same_v<T, SShutdown>)
         return MSG_SHUTDOWN;
+    else if constexpr (std::is_same_v<T, SSetAct>)
+        return MSG_SET_ACT;
+    else if constexpr (std::is_same_v<T, SActState>)
+        return MSG_ACT_STATE;
     else
         return m.type;
 }
@@ -178,6 +183,8 @@ const char* SrWeave::Proto::messageName(uint16_t type) {
         case MSG_SET_LENS: return "SET_LENS";
         case MSG_SET_PARAMS: return "SET_PARAMS";
         case MSG_SHUTDOWN: return "SHUTDOWN";
+        case MSG_SET_ACT: return "SET_ACT";
+        case MSG_ACT_STATE: return "ACT_STATE";
         default: return "UNKNOWN";
     }
 }
@@ -198,6 +205,32 @@ const char* SrWeave::Proto::lensName(uint16_t lens) {
         case LENS_ON: return "on";
         default: return "unknown";
     }
+}
+
+const char* SrWeave::Proto::actModeName(uint32_t mode) {
+    switch (mode) {
+        case ACT_MODE_OFF: return "off";
+        case ACT_MODE_STATIC: return "static";
+        case ACT_MODE_DYNAMIC: return "dynamic";
+        default: return "?";
+    }
+}
+
+SSetAct SrWeave::Proto::sanitizeAct(SSetAct act) {
+    SSetAct    out;
+    const auto FACTOR = [&](eActMask bit, float in, float& to) {
+        if (!(act.mask & bit) || !std::isfinite(in) || in < 0.F)
+            return;
+        out.mask |= bit;
+        to = std::min(in, ACT_FACTOR_MAX);
+    };
+    if ((act.mask & ACT_MODE) && act.mode <= ACT_MODE_DYNAMIC) {
+        out.mask |= ACT_MODE;
+        out.mode = act.mode;
+    }
+    FACTOR(ACT_STATIC, act.staticFactor, out.staticFactor);
+    FACTOR(ACT_DYNAMIC, act.dynamicFactor, out.dynamicFactor);
+    return out;
 }
 
 static void putVec3(CWireWriter& w, const SVec3& v) {
@@ -331,6 +364,20 @@ static std::string encodePayload(const T& m, CWireWriter& payload, std::vector<i
         putVec3(payload, m.rightEye);
     } else if constexpr (std::is_same_v<T, SShutdown>) {
         ;
+    } else if constexpr (std::is_same_v<T, SSetAct>) {
+        payload.put(m.mask);
+        payload.put(m.mode);
+        payload.putF32(m.staticFactor);
+        payload.putF32(m.dynamicFactor);
+    } else if constexpr (std::is_same_v<T, SActState>) {
+        payload.put(m.known);
+        payload.put(m.refused);
+        payload.put(m.mode);
+        payload.putF32(m.staticFactor);
+        payload.putF32(m.dynamicFactor);
+        payload.put(m.ownMode);
+        payload.putF32(m.ownStatic);
+        payload.putF32(m.ownDynamic);
     } else {
         err = std::format("cannot encode a message of unknown type {}", m.type);
     }
@@ -379,6 +426,8 @@ template std::expected<SEncoded, std::string> SrWeave::Proto::encode<SWeaveDone>
 template std::expected<SEncoded, std::string> SrWeave::Proto::encode<SSetLens>(const SSetLens&, uint32_t);
 template std::expected<SEncoded, std::string> SrWeave::Proto::encode<SSetParams>(const SSetParams&, uint32_t);
 template std::expected<SEncoded, std::string> SrWeave::Proto::encode<SShutdown>(const SShutdown&, uint32_t);
+template std::expected<SEncoded, std::string> SrWeave::Proto::encode<SSetAct>(const SSetAct&, uint32_t);
+template std::expected<SEncoded, std::string> SrWeave::Proto::encode<SActState>(const SActState&, uint32_t);
 template std::expected<SEncoded, std::string> SrWeave::Proto::encode<SUnknown>(const SUnknown&, uint32_t);
 
 static std::unexpected<SDecodeError>          fail(eDecodeError code, std::string what) {
@@ -585,6 +634,30 @@ std::expected<SDecoded, SDecodeError> SrWeave::Proto::decode(std::span<const uin
         case MSG_SHUTDOWN: {
             fdsOk   = checkFds(fds.size(), 0, "SHUTDOWN", err);
             out.msg = SShutdown{};
+            break;
+        }
+        case MSG_SET_ACT: {
+            SSetAct m;
+            r.get(m.mask);
+            r.get(m.mode);
+            r.getF32(m.staticFactor);
+            r.getF32(m.dynamicFactor);
+            fdsOk   = checkFds(fds.size(), 0, "SET_ACT", err);
+            out.msg = m;
+            break;
+        }
+        case MSG_ACT_STATE: {
+            SActState m;
+            r.get(m.known);
+            r.get(m.refused);
+            r.get(m.mode);
+            r.getF32(m.staticFactor);
+            r.getF32(m.dynamicFactor);
+            r.get(m.ownMode);
+            r.getF32(m.ownStatic);
+            r.getF32(m.ownDynamic);
+            fdsOk   = checkFds(fds.size(), 0, "ACT_STATE", err);
+            out.msg = m;
             break;
         }
         default:

@@ -270,6 +270,30 @@ TEST(ConfigLuaFeatures, stereoSrPredictIsAdvertised) {
     EXPECT_EQ(fx.eval("assert(hl.get_config('stereo_sr.predict_offset_us') == 8000)"), "");
 }
 
+// The anti-crosstalk options: one key covers all three. Also pins the live-tuning commands
+// documented in docs/openxr/13-stereo-sr.md §5.8.
+TEST(ConfigLuaFeatures, stereoSrActIsAdvertised) {
+    CXRLuaFixture fx;
+
+    fx.run(R"LUA(
+        assert(hl.features.stereo_sr_act == true, "hl.features.stereo_sr_act is not true")
+        assert(hl.get_config("stereo_sr.act_static") == -1, "act_static does not default to the runtime's own")
+        assert(hl.get_config("stereo_sr.act_dynamic") == -1, "act_dynamic does not default to the runtime's own")
+        if hl.features and hl.features.stereo_sr_act then hl.config({ stereo_sr = { act_mode = "dynamic", act_static = 0.1, act_dynamic = 0.05 } }) end
+    )LUA");
+    EXPECT_EQ(fx.errors(), "");
+
+    for (const auto* MODE : {"off", "static", "dynamic", "default"}) {
+        EXPECT_EQ(fx.eval(std::format("hl.config({{ stereo_sr = {{ act_mode = '{}' }} }})", MODE)), "") << MODE;
+    }
+    EXPECT_EQ(fx.eval("hl.config({ stereo_sr = { act_static = 0.075 } })"), "");
+    EXPECT_EQ(fx.eval("assert(math.abs(hl.get_config('stereo_sr.act_static') - 0.075) < 1e-6)"), "");
+    EXPECT_EQ(fx.eval("hl.config({ stereo_sr = { act_mode = 'default', act_static = -1, act_dynamic = -1 } })"), "");
+
+    EXPECT_NE(fx.eval("hl.config({ stereo_sr = { act_static = 0.6 } })"), "");
+    EXPECT_NE(fx.eval("hl.config({ stereo_sr = { act_mode = 'strong' } })"), "");
+}
+
 TEST(ConfigLuaFeatures, realtimeSchedulingIsAdvertised) {
     CXRLuaFixture fx;
 

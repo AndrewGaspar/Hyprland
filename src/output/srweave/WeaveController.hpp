@@ -144,6 +144,9 @@ namespace SrWeave {
         void onStatus(const Proto::SStatus& st);
         void onImportResult(const Proto::SImportResult& res);
         void onWeaveDone(Proto::SWeaveDone& done);
+        void onActState(const Proto::SActState& st);
+        // before a WEAVE: tell the helper the stereo_sr:act_* overrides if they changed
+        void syncAct();
         template <typename T>
         bool send(const T& msg);
 
@@ -200,6 +203,11 @@ namespace SrWeave {
         int                            m_helperLosses = 0; // in this controller's lifetime, never reset (Realtime::helperMode)
 
         Proto::SStatus                 m_status;
+
+        // anti-crosstalk (§5.8), per helper process: what it was last told (nothing yet = no
+        // overrides) and what it last reported
+        Proto::SSetAct                  m_actSent;
+        std::optional<Proto::SActState> m_actState;
 
         SP<Aquamarine::CSwapchain>     m_inputChain;
         SP<Aquamarine::CSwapchain>     m_outputChain;

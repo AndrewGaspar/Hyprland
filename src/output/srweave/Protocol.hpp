@@ -1,6 +1,6 @@
 #pragma once
 
-// hypxr-srweave wire protocol, version 1, revision 2 (docs/openxr/13-stereo-sr.md §4).
+// hypxr-srweave wire protocol, version 1, revision 3 (docs/openxr/13-stereo-sr.md §4).
 //
 // The compositor and the out-of-process LeiaSR weave helper (tools/hypxr-srweave) talk over an
 // AF_UNIX SOCK_SEQPACKET socketpair: one message per packet, fds attached with SCM_RIGHTS. This
@@ -29,8 +29,9 @@ namespace SrWeave::Proto {
     // the wire major, in every header: a packet of another major is refused
     inline constexpr uint16_t VERSION = 1;
     // the feature revision within the major, negotiated once: HELLO offers a range, STATUS.protocol
-    // answers the one in use. Revision 2 added WEAVE_INPUT_UNCHANGED (docs §4, §5.3).
-    inline constexpr uint16_t REVISION      = 2;
+    // answers the one in use. Revision 2 added WEAVE_INPUT_UNCHANGED (docs §4, §5.3), revision 3
+    // SET_ACT and ACT_STATE (§5.8): neither side sends those below revision 3.
+    inline constexpr uint16_t REVISION      = 3;
     inline constexpr uint16_t MIN_REVISION  = 1;
     inline constexpr size_t   HEADER_SIZE   = 16;
     inline constexpr size_t   MAX_PACKET    = 4096;
@@ -38,6 +39,9 @@ namespace SrWeave::Proto {
     inline constexpr size_t   MAX_PLANES    = 4;
     inline constexpr size_t   MAX_MODIFIERS = 64;
     inline constexpr size_t   MAX_STRING    = 256;
+    // the largest anti-crosstalk coefficient: at half of each view in the other there is no
+    // separation left to restore (a display that leaks 2.5% takes 0.025)
+    inline constexpr float ACT_FACTOR_MAX = 0.5F;
 
     enum eMessageType : uint16_t {
         MSG_HELLO          = 1,  // C->H
@@ -51,6 +55,8 @@ namespace SrWeave::Proto {
         MSG_SET_LENS       = 9,  // C->H
         MSG_SET_PARAMS     = 10, // C->H
         MSG_SHUTDOWN       = 11, // C->H
+        MSG_SET_ACT        = 12, // C->H, revision 3
+        MSG_ACT_STATE      = 13, // H->C, revision 3, once READY and whenever a value changes
     };
 
     enum eHelperState : uint16_t {
@@ -135,6 +141,20 @@ namespace SrWeave::Proto {
         PARAM_SIMULATED_VIEWER  = (1 << 3),
         PARAM_SHADER_SRGB_READ  = (1 << 4),
         PARAM_SHADER_SRGB_WRITE = (1 << 5),
+    };
+
+    // SrACTMode's values
+    enum eActMode : uint32_t {
+        ACT_MODE_OFF     = 0,
+        ACT_MODE_STATIC  = 1,
+        ACT_MODE_DYNAMIC = 2,
+    };
+
+    // the anti-crosstalk values, in SSetAct::mask and SActState
+    enum eActMask : uint32_t {
+        ACT_MODE    = (1 << 0),
+        ACT_STATIC  = (1 << 1),
+        ACT_DYNAMIC = (1 << 2),
     };
 
     struct SVec3 {
@@ -266,6 +286,30 @@ namespace SrWeave::Proto {
         bool operator==(const SShutdown&) const = default;
     };
 
+    // The whole set of anti-crosstalk overrides: a value whose mask bit is clear is the runtime's own
+    // again. Coefficients are fractions (0.025 = 2.5%).
+    struct SSetAct {
+        uint32_t mask          = 0; // eActMask
+        uint32_t mode          = 0; // eActMode
+        float    staticFactor  = 0.F;
+        float    dynamicFactor = 0.F;
+
+        bool     operator==(const SSetAct&) const = default;
+    };
+
+    struct SActState {
+        uint32_t known         = 0; // eActMask: the values below that the runtime reports
+        uint32_t refused       = 0; // eActMask: overrides the runtime did not take
+        uint32_t mode          = 0; // in effect, from the runtime's getters
+        float    staticFactor  = 0.F;
+        float    dynamicFactor = 0.F;
+        uint32_t ownMode       = 0; // what the runtime uses without the override
+        float    ownStatic     = 0.F;
+        float    ownDynamic    = 0.F;
+
+        bool     operator==(const SActState&) const = default;
+    };
+
     // a message of a type this build does not know: skipped by the receiver, its fds closed
     struct SUnknown {
         uint16_t type = 0;
@@ -273,7 +317,8 @@ namespace SrWeave::Proto {
         bool     operator==(const SUnknown&) const = default;
     };
 
-    using UMessage = std::variant<SHello, SStatus, SFormats, SImportBuffer, SImportResult, SReleaseBuffer, SWeave, SWeaveDone, SSetLens, SSetParams, SShutdown, SUnknown>;
+    using UMessage =
+        std::variant<SHello, SStatus, SFormats, SImportBuffer, SImportResult, SReleaseBuffer, SWeave, SWeaveDone, SSetLens, SSetParams, SShutdown, SSetAct, SActState, SUnknown>;
 
     // An encoded packet. `fds` are BORROWED from the message that was encoded: they stay owned by
     // it and must outlive the send.
@@ -312,6 +357,11 @@ namespace SrWeave::Proto {
     const char* messageName(uint16_t type);
     const char* stateName(uint16_t state);
     const char* lensName(uint16_t lens);
+    const char* actModeName(uint32_t mode);
+
+    // `act` with only what a runtime may be given: an unknown mode and a negative or non-finite
+    // coefficient lose their mask bit, a coefficient is at most ACT_FACTOR_MAX, unset fields are 0
+    SSetAct sanitizeAct(SSetAct act);
 
     // One overload per message type (explicitly instantiated in Protocol.cpp) so a message that
     // owns fds can be encoded in place, and one for the variant.

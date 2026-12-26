@@ -879,6 +879,16 @@ std::vector<SP<IValue>> Values::getConfigValues() {
                 "microseconds added to the instant the weave predicts the viewer's eyes for, which is otherwise the start of the frame's scanout: raise it if the 3D image "
                 "shimmers while the head moves, lower it if the image overshoots",
                 0, {.min = -50000, .max = 100000}),
+        MS<Int>("stereo_sr:act_mode",
+                "anti-crosstalk (ghost reduction) mode of the weaver: default (the LeiaSR runtime's own), off, static (the same everywhere) or dynamic (follows the viewer's eyes)",
+                -1, {.min = -1, .max = 2, .map = OptionMap{{"default", -1}, {"off", 0}, {"static", 1}, {"dynamic", 2}}}),
+        MS<Float>("stereo_sr:act_static",
+                  "how much of the other eye's image the static and dynamic anti-crosstalk modes cancel, as a fraction (0.025 = 2.5%): raise it until ghosts vanish, lower it if "
+                  "dark ghosts appear (negative = the LeiaSR runtime's own)",
+                  -1.0, {.min = -1, .max = 0.5}),
+        MS<Float>("stereo_sr:act_dynamic",
+                  "how much more the dynamic anti-crosstalk mode cancels as the viewing angle and distance grow, as a fraction (negative = the LeiaSR runtime's own)", -1.0,
+                  {.min = -1, .max = 0.5}),
 
         /*
          * openxr:

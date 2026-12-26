@@ -3,6 +3,7 @@
 // The helper's protocol server and per-frame weave (docs/openxr/13-stereo-sr.md §§4–5).
 // Single-threaded: one poll() loop over the socket, the SR event fd and a signalfd.
 
+#include "ActControl.hpp"
 #include "GpuSelect.hpp"
 #include "Protocol.hpp"
 #include "RealtimePolicy.hpp"
@@ -58,6 +59,9 @@ namespace SrWeave {
         void onWeave(Proto::SWeave& msg);
         void onSetLens(const Proto::SSetLens& msg);
         void onSetParams(const Proto::SSetParams& msg);
+        void onSetAct(const Proto::SSetAct& msg);
+        // ACT_STATE, if the client speaks revision 3 and a value differs from the last one sent
+        void reportAct();
         void sendStatus();
         void checkLensRelease();
         void sendFormats();
@@ -85,6 +89,10 @@ namespace SrWeave {
         uint64_t                                                            m_weaves      = 0;
         uint64_t                                                            m_reweaves    = 0;
         uint32_t                                                            m_lastInputId = 0;
+        CActControl                                                         m_act;
+        std::optional<Proto::SActState>                                     m_actSent;
+        bool                                                                m_actChanged = false; // a SET_ACT since the last report
+        std::chrono::steady_clock::time_point                               m_actReadAt;
         std::chrono::steady_clock::time_point                               m_waitStart;
         bool                                                                m_waitHinted = false;
         std::optional<std::chrono::steady_clock::time_point>                m_lensCheckAt;

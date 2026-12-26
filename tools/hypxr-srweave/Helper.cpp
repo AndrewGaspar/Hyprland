@@ -29,6 +29,7 @@ static constexpr int LOCATION_GRACE_S    = 2;
 static constexpr int LENS_CHECK_DELAY_MS = 2000;
 static constexpr int FENCE_TIMEOUT_MS    = 2000;
 static constexpr int CPU_FENCE_WAIT_MS   = 1000;
+static constexpr int ACT_READ_INTERVAL_S = 1; // how often the anti-crosstalk values are read back while nothing asks for a change
 
 CHelper::CHelper(SHelperOptions&& opts) : m_opts(std::move(opts)) {
     m_status.renderMajor = m_opts.renderNode.major;
@@ -197,6 +198,7 @@ void CHelper::tryBecomeReady() {
     if (m_helloSeen) {
         sendStatus();
         sendFormats();
+        reportAct();
     }
 }
 
@@ -273,6 +275,7 @@ void CHelper::onHello(const SHello& msg) {
         return;
     }
     sendFormats();
+    reportAct();
 }
 
 void CHelper::onImport(SImportBuffer& msg) {
@@ -378,6 +381,7 @@ int CHelper::weave(SWeave& msg, const CDmabufImage& in, const CDmabufImage& out,
         srWeaverSetPresentOrigin(w, m_originX, m_originY);
     }
     m_sr.setTarget(msg.targetPresentNs);
+    m_act.apply(m_sr, [](const std::string& line) { Log::line(line); });
     srWeaverSetCommandBufferVulkan(w, f.cmd);
     const SrResult WOVEN = srWeaverWeave(w);
 
@@ -460,6 +464,10 @@ void CHelper::onWeave(SWeave& msg) {
     ++m_weaves;
     send(done);
 
+    // after the answer: the client is waiting for that one
+    if (m_actChanged || std::chrono::steady_clock::now() - m_actReadAt > std::chrono::seconds(ACT_READ_INTERVAL_S))
+        reportAct();
+
     if (done.status == STATUS_DEVICE_LOST) {
         fail(REASON_VULKAN, "GPU device lost while weaving");
         m_quit = true;
@@ -497,6 +505,25 @@ void CHelper::onSetParams(const SSetParams& msg) {
     }
 }
 
+void CHelper::onSetAct(const SSetAct& msg) {
+    if (m_status.protocol < 3)
+        return;
+    m_act.request(msg); // applied right before the next weave
+    m_actChanged = true;
+}
+
+void CHelper::reportAct() {
+    if (m_status.protocol < 3 || m_status.state != STATE_READY || !m_sr.m_weaver)
+        return;
+    m_actChanged  = false;
+    m_actReadAt   = std::chrono::steady_clock::now();
+    const auto ST = m_act.state(m_sr);
+    if (ST == m_actSent)
+        return;
+    m_actSent = ST;
+    send(ST);
+}
+
 bool CHelper::handle(SDecoded& in) {
     std::visit(
         [&]<typename T>(T& m) {
@@ -512,6 +539,8 @@ bool CHelper::handle(SDecoded& in) {
                 onSetLens(m);
             else if constexpr (std::is_same_v<T, SSetParams>)
                 onSetParams(m);
+            else if constexpr (std::is_same_v<T, SSetAct>)
+                onSetAct(m);
             else if constexpr (std::is_same_v<T, SShutdown>) {
                 Log::line("SHUTDOWN");
                 m_quit = true;

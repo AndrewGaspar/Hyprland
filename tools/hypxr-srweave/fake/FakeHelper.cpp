@@ -14,8 +14,14 @@
 //                             LINEAR, and paints every output it accepts with FAKE_WOVEN_PATTERN:
 //                             1-pixel columns alternating magenta and green, the stand-in for a woven
 //                             image that a capture test must never see in a 2D capture) |
-//                             slow=MS (answers every WEAVE MS ms late: a helper that misses the frame)
+//                             slow=MS (answers every WEAVE MS ms late: a helper that misses the frame) |
+//                             rev2 (a helper from before SET_ACT / ACT_STATE; a SET_ACT makes it exit) |
+//                             noact (the runtime refuses the anti-crosstalk coefficients)
+//
+// Anti-crosstalk: the real helper's CActControl over a pretend runtime whose own values are dynamic,
+// 0.025 and 0.01, and which reloads its configuration (dropping any coefficient set) every 30 weaves.
 
+#include "ActControl.hpp"
 #include "Protocol.hpp"
 #include "Transport.hpp"
 
@@ -26,11 +32,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <print>
 #include <string>
 #include <string_view>
@@ -86,6 +94,48 @@ static bool paintPattern(const SImportBuffer& m) {
     return true;
 }
 
+class CFakeActRuntime : public IActBackend {
+  public:
+    explicit CFakeActRuntime(bool factors) : m_hasFactors(factors) {
+        ;
+    }
+
+    std::string getMode(uint32_t& mode) override {
+        mode = m_mode;
+        return "";
+    }
+
+    std::string setMode(uint32_t mode) override {
+        m_mode = mode;
+        return "";
+    }
+
+    std::string getFactor(eActFactor which, float& factor) override {
+        if (!m_hasFactors)
+            return "FEATURE_NOT_SUPPORTED";
+        factor = m_factors[which];
+        return "";
+    }
+
+    std::string setFactor(eActFactor which, float factor) override {
+        if (!m_hasFactors)
+            return "FEATURE_NOT_SUPPORTED";
+        m_factors[which] = factor;
+        return "";
+    }
+
+    void reload() {
+        m_factors = OWN_FACTORS;
+    }
+
+  private:
+    static constexpr std::array<float, 2> OWN_FACTORS = {0.025F, 0.01F};
+
+    bool                                  m_hasFactors = true;
+    uint32_t                              m_mode       = ACT_MODE_DYNAMIC;
+    std::array<float, 2>                  m_factors    = OWN_FACTORS;
+};
+
 int main(int argc, char** argv) {
     int  fd        = 3;
     bool allowLens = false;
@@ -126,6 +176,19 @@ int main(int argc, char** argv) {
         status.message = "fake: version mismatch";
     }
 
+    CFakeActRuntime          actRuntime(MODE != "noact");
+    CActControl              act;
+    std::optional<SActState> actSent;
+    const auto               reportAct = [&]() {
+        if (status.protocol < 3 || status.state != STATE_READY)
+            return;
+        const auto ST = act.state(actRuntime);
+        if (ST == actSent)
+            return;
+        actSent = ST;
+        (void)Transport::send(fd, ST, ++seq);
+    };
+
     int      weaves = 0, reweaves = 0, badReweaves = 0;
     uint32_t lastInput = 0;
     while (true) {
@@ -144,9 +207,17 @@ int main(int argc, char** argv) {
             [&]<typename T>(T& m) {
                 if constexpr (std::is_same_v<T, SHello>) {
                     if (status.state != STATE_FAILED)
-                        status.protocol = negotiateRevision(m.protoMin, m.protoMax);
+                        status.protocol = negotiateRevision(m.protoMin, MODE == "rev2" ? std::min<uint16_t>(m.protoMax, 2) : m.protoMax);
                     std::println(stderr, "fake helper: HELLO from {} (protocol {}..{}, using {})", m.clientName, m.protoMin, m.protoMax, status.protocol);
                     (void)Transport::send(fd, status, ++seq);
+                    reportAct();
+                } else if constexpr (std::is_same_v<T, SSetAct>) {
+                    if (status.protocol < 3) {
+                        std::println(stderr, "fake helper: [sr error] SET_ACT at revision {}, exiting", status.protocol);
+                        std::_Exit(4);
+                    }
+                    std::println(stderr, "fake helper: SET_ACT mask {:#x} mode {} static {} dynamic {}", m.mask, m.mode, m.staticFactor, m.dynamicFactor);
+                    act.request(m);
                 } else if constexpr (std::is_same_v<T, SImportBuffer>) {
                     bool OK = MODE != "fail-import";
                     if (OK && MODE == "pattern" && m.role == ROLE_OUTPUT) {
@@ -180,6 +251,9 @@ int main(int argc, char** argv) {
                             std::println(stderr, "fake helper: [sr error] WEAVE {} re-weaves input {}, but the last weave read input {}", m.frameId, m.inputId, lastInput);
                     }
                     lastInput = m.inputId;
+                    if (weaves % 30 == 29)
+                        actRuntime.reload();
+                    act.apply(actRuntime, [](const std::string& line) { std::println(stderr, "fake helper: {}", line); });
                     SWeaveDone done;
                     done.frameId   = m.frameId;
                     done.outputId  = m.outputId;
@@ -188,6 +262,7 @@ int main(int argc, char** argv) {
                     done.horizonUs = TARGET > NOWNS ? static_cast<uint32_t>((TARGET - NOWNS) / 1000) : 0U;
                     done.tracking  = TRACKING_SIMULATED;
                     (void)Transport::send(fd, done, ++seq);
+                    reportAct();
                     if (++weaves == 1 || weaves % 600 == 0)
                         std::println(stderr, "fake helper: {} weaves, {} re-weaves", weaves, reweaves);
                     if (EXITAFTER >= 0 && weaves >= EXITAFTER) {
