@@ -2711,6 +2711,19 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
     if UNLIKELY (pMonitor->isStereo() && *PDEPTHSCALE > 0 && pMonitor->depthIsAnimating())
         pMonitor->m_forceFullFrames = std::max(pMonitor->m_forceFullFrames, 2);
 
+    // stereo:sr (docs/openxr/13-stereo-sr.md §§5–6): the weave decision comes BEFORE tearing and
+    // direct scanout. The controller's self-gates follow it (CWeaveController::updateGates): from
+    // the first frame that wants 3D the output drops scanout, the solitary candidate and the
+    // hardware cursor, so the frame that weaves is always a composite; in 2D, and once the lens is
+    // withdrawn, they are released and the output is a plain monitor (fullscreen games scan out).
+    // The lens hysteresis lives in the controller.
+    bool srContent = false, srWeaves = false;
+    if UNLIKELY (pMonitor->m_srWeave) {
+        srContent         = stereoContentActive(pMonitor);
+        const bool WANT3D = srContent && pMonitor->m_dpmsStatus && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
+        srWeaves          = pMonitor->m_srWeave->beginFrame(WANT3D);
+    }
+
     // tearing and DS first
     bool       shouldTear              = pMonitor->updateTearing();
     const bool canAttemptDirectScanout = pMonitor->canAttemptDirectScanoutFast();
@@ -2831,18 +2844,13 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
     // render data. This is layered stereo, not an image-space warp: what a raised window uncovers
     // is drawn, because it was always going to be drawn (§6.1).
     //
-    // stereo:sr (docs/openxr/13-stereo-sr.md §5) asks its weave controller instead: the second
-    // composite is only worth drawing on a frame that will be woven, and the controller owns the
-    // lens hysteresis that decides that. A frame that is not woven is exactly a stereo:off frame.
-    const bool STEREOCONTENT = stereoContentActive(pMonitor);
-    bool       srWeaves      = false;
-    if UNLIKELY (pMonitor->m_srWeave) {
-        const bool WANT3D = STEREOCONTENT && pMonitor->m_dpmsStatus && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
-        srWeaves          = pMonitor->m_srWeave->beginFrame(WANT3D);
-    }
-    const int     PANES      = Monitor::Stereo::weavesOffscreen(pMonitor->m_stereoMode) ? (srWeaves && STEREOCONTENT ? 2 : 1) :
-                                                                                          ((depthProducerActive(pMonitor) || STEREOCONTENT) ? pMonitor->stereoPaneCount() : 1);
-    const CRegion PANEDAMAGE = ctx.m_data.damage;
+    // stereo:sr (docs/openxr/13-stereo-sr.md §5) asked its weave controller above, before direct
+    // scanout: the second composite is only worth drawing on a frame that will be woven. A frame
+    // that is not woven is exactly a stereo:off frame.
+    const bool    STEREOCONTENT = pMonitor->m_srWeave ? srContent : stereoContentActive(pMonitor);
+    const int     PANES         = Monitor::Stereo::weavesOffscreen(pMonitor->m_stereoMode) ? (srWeaves && STEREOCONTENT ? 2 : 1) :
+                                                                                             ((depthProducerActive(pMonitor) || STEREOCONTENT) ? pMonitor->stereoPaneCount() : 1);
+    const CRegion PANEDAMAGE    = ctx.m_data.damage;
 
     // ...and how many DISTINCT composites actually reach the pack, counted as they are handed over
     // rather than predicted from the predicate. The difference matters: finishStereoPane can fail

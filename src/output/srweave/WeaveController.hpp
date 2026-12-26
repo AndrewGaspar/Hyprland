@@ -67,6 +67,16 @@ namespace SrWeave {
         // weaving, or a debounce running: keep full-damage frames coming every vblank
         bool wantsContinuousFrames() const;
 
+        // --- the self-gates (docs/openxr/13-stereo-sr.md §5.4) ---
+        // what the monitor gives up right now (software cursor, no direct scanout or tearing, no
+        // VRR). Changes only through updateGates(), so every reader sees the same set between two
+        // evaluations.
+        const SGateSet& gates() const;
+        // re-evaluate the gates and apply an edge to the monitor: the cursor lock and the solitary
+        // candidate at once (safe before a frame is begun; renderMonitor calls beginFrame there),
+        // VRR from the event loop (ensureVRR commits). Arms a timer for a hold that runs out.
+        void updateGates();
+
         // --- introspection (hyprctl monitors) ---
         std::string describe(bool json) const;
         pid_t       helperPid() const;
@@ -108,13 +118,16 @@ namespace SrWeave {
         bool send(const T& msg);
 
         // rings
-        bool                           buildRings();
-        void                           releaseRings(bool tellHelper);
-        bool                           canWeave() const;
-        void                           reapSlots();
+        bool        buildRings();
+        void        releaseRings(bool tellHelper);
+        bool        canWeave() const;
+        void        reapSlots();
 
-        int64_t                        nowMs() const;
-        std::string                    tag() const;
+        int64_t     nowMs() const;
+        std::string tag() const;
+
+        // gates
+        void                           queueGateUpdate();
 
         PHLMONITORREF                  m_monitor;
         CWeaveState                    m_state;
@@ -128,6 +141,8 @@ namespace SrWeave {
         wl_event_source*               m_pidfdSource  = nullptr;
         std::string                    m_stderrPartial;
         SP<CEventLoopTimer>            m_spawnTimer;
+        SP<CEventLoopTimer>            m_gateTimer;
+        SGateSet                       m_gates;
         CHyprSignalListener            m_dpmsListener;
         uint32_t                       m_seq           = 0;
         bool                           m_reportedSpawn = false;

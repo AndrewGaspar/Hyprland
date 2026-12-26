@@ -233,3 +233,117 @@ TEST(SrWeaveState, SuspendDropsTheLensWithoutAFrame) {
     EXPECT_FALSE(s.beginFrame(10249, true, true));
     EXPECT_TRUE(s.beginFrame(10250, true, true));
 }
+
+// --- the self-gates (docs/openxr/13-stereo-sr.md §5.4) ------------------------------------
+
+namespace {
+    constexpr SGateSet NONE    = {};
+    constexpr SGateSet ALL     = {.softwareCursor = true, .noScanout = true, .noVRR = true};
+    constexpr SGateSet VRRONLY = {.softwareCursor = false, .noScanout = false, .noVRR = true};
+}
+
+TEST(SrWeaveGates, PureFunction) {
+    SWeavePolicy p;                                           // off delay 1500, VRR hold 10000
+    EXPECT_EQ(gatesFor(false, false, std::nullopt, p), NONE); // never wanted: a plain monitor
+    EXPECT_EQ(gatesFor(true, false, std::nullopt, p), ALL);
+    EXPECT_EQ(gatesFor(false, true, std::nullopt, p), ALL); // the lens-off frame is still composited
+    EXPECT_EQ(gatesFor(false, false, 0, p), ALL);           // the on-delay window
+    EXPECT_EQ(gatesFor(false, false, 1499, p), ALL);
+    EXPECT_EQ(gatesFor(false, false, 1500, p), VRRONLY);
+    EXPECT_EQ(gatesFor(false, false, 9999, p), VRRONLY);
+    EXPECT_EQ(gatesFor(false, false, 10000, p), NONE);
+
+    // a VRR hold shorter than the off delay never releases VRR before the cursor
+    p.vrrHoldMs = 0;
+    EXPECT_EQ(gatesFor(false, false, 1499, p), ALL);
+    EXPECT_EQ(gatesFor(false, false, 1500, p), NONE);
+
+    EXPECT_STREQ(gatesName(NONE), "none");
+    EXPECT_STREQ(gatesName(ALL), "cursor,scanout,vrr");
+    EXPECT_STREQ(gatesName(VRRONLY), "vrr");
+}
+
+TEST(SrWeaveGates, PlainUntilTheHelperCanWeave) {
+    CWeaveState s;
+    EXPECT_EQ(s.gates(0), NONE);
+    s.onSpawned(0);
+    EXPECT_FALSE(frames(s, 0, 2000, true)); // STARTING: stereo content visible, but nothing can weave
+    EXPECT_EQ(s.gates(2000), NONE);
+    s.onReady(2000);
+    EXPECT_FALSE(s.beginFrame(2000, true, false)); // READY, rings not imported yet
+    EXPECT_EQ(s.gates(2000), NONE);
+    EXPECT_FALSE(s.nextGateChangeAtMs(2000).has_value());
+}
+
+TEST(SrWeaveGates, GatedFromTheFirstWantBeforeTheFirstWovenFrame) {
+    auto s = readyState();
+    EXPECT_EQ(s.gates(1000), NONE);
+    EXPECT_FALSE(s.beginFrame(1000, true, true)); // the on delay starts...
+    EXPECT_EQ(s.gates(1000), ALL);                // ...and the gates are already up
+    for (int64_t t = 1016; t < 1250; t += 16) {
+        EXPECT_FALSE(s.beginFrame(t, true, true));
+        EXPECT_EQ(s.gates(t), ALL);
+    }
+    EXPECT_TRUE(s.beginFrame(1250, true, true)); // the first frame that weaves was gated all along
+    EXPECT_EQ(s.gates(1250), ALL);
+}
+
+TEST(SrWeaveGates, ReleasedOnlyAfterTheLensIsWithdrawn) {
+    auto s = readyState();
+    EXPECT_TRUE(frames(s, 0, 400, true));
+    EXPECT_EQ(s.endFrame(true), LENS_CMD_ON);
+
+    // content gone at 400: still weaving for the off delay
+    EXPECT_TRUE(frames(s, 400, 1900, false));
+    EXPECT_EQ(s.gates(1899), ALL);
+    EXPECT_FALSE(s.nextGateChangeAtMs(1899).has_value()); // frames drive it while weaving
+
+    // 2D from 1900, but the lens request stands until that 2D frame is presented
+    EXPECT_FALSE(s.beginFrame(1904, false, true));
+    EXPECT_EQ(s.gates(1904), ALL);
+    EXPECT_EQ(s.endFrame(false), LENS_CMD_OFF);
+    // the last want was the frame at 384: cursor and scanout are free, VRR held
+    EXPECT_EQ(s.gates(1904), VRRONLY);
+    ASSERT_TRUE(s.nextGateChangeAtMs(1904).has_value());
+    EXPECT_EQ(*s.nextGateChangeAtMs(1904), 384 + 10000);
+    EXPECT_EQ(s.gates(384 + 10000), NONE);
+    EXPECT_FALSE(s.nextGateChangeAtMs(384 + 10000).has_value());
+}
+
+TEST(SrWeaveGates, ACancelledRiseHoldsThenReleasesOnATimer) {
+    auto s = readyState();
+    EXPECT_FALSE(frames(s, 1000, 1100, true)); // a blip shorter than the on delay
+    EXPECT_FALSE(s.beginFrame(1100, false, true));
+    EXPECT_EQ(s.gates(1100), ALL);
+    // no frames come in 2D: the release is a deadline, not a frame
+    ASSERT_TRUE(s.nextGateChangeAtMs(1100).has_value());
+    const int64_t LAST = 1096;
+    EXPECT_EQ(*s.nextGateChangeAtMs(1100), LAST + 1500);
+    EXPECT_EQ(s.gates(LAST + 1500), VRRONLY);
+    EXPECT_EQ(*s.nextGateChangeAtMs(LAST + 1500), LAST + 10000);
+}
+
+TEST(SrWeaveGates, NoFlappingUnderAFastToggle) {
+    // alt-tabbing through a stereo window at 10 Hz: the gates (cursor plane, scanout, VRR) hold
+    auto s       = readyState();
+    int  changes = 0;
+    auto last    = s.gates(0);
+    for (int64_t t = 0; t < 5000; t += 16) {
+        s.beginFrame(t, (t / 50) % 2 == 0, true);
+        const auto G = s.gates(t);
+        changes += !(G == last);
+        last = G;
+    }
+    EXPECT_EQ(changes, 1); // the one rise
+    EXPECT_EQ(last, ALL);
+}
+
+TEST(SrWeaveGates, ALostHelperHoldsForTheOffDelayOnly) {
+    auto s = readyState();
+    EXPECT_TRUE(frames(s, 0, 400, true));
+    EXPECT_EQ(s.endFrame(true), LENS_CMD_ON);
+    s.onLost(400);
+    EXPECT_EQ(s.gates(400), ALL);             // the immediate respawn usually brings it back within this
+    EXPECT_FALSE(frames(s, 400, 3000, true)); // not READY: wanting does not extend the hold
+    EXPECT_EQ(s.gates(3000), VRRONLY);
+}

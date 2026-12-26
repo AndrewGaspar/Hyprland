@@ -118,7 +118,9 @@ bool CWeaveState::beginFrame(int64_t nowMs, bool want3D, bool canWeave) {
     }
 
     if (want3D) {
-        m_haveUnwant = false;
+        m_haveLastWant = true;
+        m_lastWantAt   = nowMs;
+        m_haveUnwant   = false;
         if (!m_haveWant) {
             m_haveWant  = true;
             m_wantSince = nowMs;
@@ -169,6 +171,47 @@ bool CWeaveState::lensOnRequested() const {
 
 bool CWeaveState::transitionPending() const {
     return (m_haveWant && !m_weaving) || (m_haveUnwant && m_weaving);
+}
+
+bool SrWeave::SGateSet::any() const {
+    return softwareCursor || noScanout || noVRR;
+}
+
+SGateSet SrWeave::gatesFor(bool weaving, bool lensOnRequested, std::optional<int64_t> msSinceWant, const SWeavePolicy& policy) {
+    const bool    STANDING = weaving || lensOnRequested;
+    const int64_t VRRHOLD  = std::max(policy.lensOffDelayMs, policy.vrrHoldMs);
+    const bool    HELD     = STANDING || (msSinceWant && *msSinceWant < policy.lensOffDelayMs);
+    return {
+        .softwareCursor = HELD,
+        .noScanout      = HELD,
+        .noVRR          = STANDING || (msSinceWant && *msSinceWant < VRRHOLD),
+    };
+}
+
+const char* SrWeave::gatesName(const SGateSet& gates) {
+    if (gates.softwareCursor && gates.noScanout && gates.noVRR)
+        return "cursor,scanout,vrr";
+    if (!gates.any())
+        return "none";
+    if (gates == SGateSet{.softwareCursor = false, .noScanout = false, .noVRR = true})
+        return "vrr";
+    if (gates == SGateSet{.softwareCursor = true, .noScanout = true, .noVRR = false})
+        return "cursor,scanout";
+    return "partial";
+}
+
+SGateSet CWeaveState::gates(int64_t nowMs) const {
+    return gatesFor(m_weaving, m_lensOn, m_haveLastWant ? std::optional<int64_t>{nowMs - m_lastWantAt} : std::nullopt, m_policy);
+}
+
+std::optional<int64_t> CWeaveState::nextGateChangeAtMs(int64_t nowMs) const {
+    if (m_weaving || m_lensOn || !m_haveLastWant)
+        return std::nullopt;
+    for (const int64_t AT : {m_lastWantAt + m_policy.lensOffDelayMs, m_lastWantAt + std::max(m_policy.lensOffDelayMs, m_policy.vrrHoldMs)}) {
+        if (AT > nowMs)
+            return AT;
+    }
+    return std::nullopt;
 }
 
 void CWeaveState::onWeaveSent(int64_t nowMs) {

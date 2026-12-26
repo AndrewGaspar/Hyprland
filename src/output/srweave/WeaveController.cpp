@@ -4,6 +4,7 @@
 #include "../Monitor.hpp"
 #include "../../Compositor.hpp"
 #include "../../config/ConfigValue.hpp"
+#include "../../config/shared/monitor/MonitorRuleManager.hpp"
 #include "../../debug/log/Logger.hpp"
 #include "../../helpers/time/Time.hpp"
 #include "../../managers/eventLoop/EventLoopManager.hpp"
@@ -154,6 +155,10 @@ CWeaveController::CWeaveController(PHLMONITOR monitor) : m_monitor(monitor) {
         nullptr);
     g_pEventLoopManager->addTimer(m_spawnTimer);
 
+    // a gate hold that runs out with no frame to notice it (2D after a weave, a cancelled rise)
+    m_gateTimer = makeShared<CEventLoopTimer>(std::nullopt, [this](SP<CEventLoopTimer> self, void* data) { updateGates(); }, nullptr);
+    g_pEventLoopManager->addTimer(m_gateTimer);
+
     // a dark output renders no frames, so the per-frame debounce cannot switch the lens off
     m_dpmsListener = monitor->m_events.dpmsChanged.listen([this] {
         const auto MON = m_monitor.lock();
@@ -161,6 +166,7 @@ CWeaveController::CWeaveController(PHLMONITOR monitor) : m_monitor(monitor) {
             return;
         LOG(Log::DEBUG, "{}: lens OFF (output dark)", tag());
         send(SSetLens{.want = LENS_OFF});
+        queueGateUpdate();
     });
 
     LOG(Log::DEBUG, "{}: stereo:sr enabled, starting the weave helper", tag());
@@ -171,6 +177,8 @@ CWeaveController::~CWeaveController() {
     try {
         if (m_spawnTimer && g_pEventLoopManager)
             g_pEventLoopManager->removeTimer(m_spawnTimer);
+        if (m_gateTimer && g_pEventLoopManager)
+            g_pEventLoopManager->removeTimer(m_gateTimer);
 
         // the helper exits on SHUTDOWN or on EOF, withdrawing its lens request on the way out;
         // the reaper only matters if it is wedged
@@ -316,6 +324,7 @@ void CWeaveController::lost(const std::string& reason) {
     m_status = {};
 
     armSpawnTimer();
+    queueGateUpdate();
     if (const auto MON = m_monitor.lock())
         g_pHyprRenderer->damageMonitor(MON);
 }
@@ -621,6 +630,10 @@ bool CWeaveController::beginFrame(bool want3D) {
             }
         }
     }
+
+    // before the frame is begun: a frame that weaves (or will, once the on delay runs out) must
+    // already have dropped direct scanout and the hardware cursor
+    updateGates();
     return m_frameWeaves;
 }
 
@@ -736,6 +749,48 @@ void CWeaveController::framePresented(bool woven) {
         return;
     LOG(Log::DEBUG, "{}: lens {} ({} frame on screen)", tag(), CMD == LENS_CMD_ON ? "ON" : "OFF", woven ? "a woven" : "a 2D");
     send(SSetLens{.want = CMD == LENS_CMD_ON ? LENS_ON : LENS_OFF});
+    // the withdrawn request may release the gates; this runs inside the render pass, so not here
+    if (CMD == LENS_CMD_OFF)
+        queueGateUpdate();
+}
+
+const SGateSet& CWeaveController::gates() const {
+    return m_gates;
+}
+
+void CWeaveController::updateGates() {
+    const auto NOW  = nowMs();
+    const auto NEXT = m_state.gates(NOW);
+    const auto MON  = m_monitor.lock();
+
+    if (const auto AT = m_state.nextGateChangeAtMs(NOW); AT && m_gateTimer)
+        m_gateTimer->updateTimeout(std::chrono::milliseconds(std::max<int64_t>(1, *AT - NOW)));
+
+    if (NEXT == m_gates || !MON)
+        return;
+
+    const bool VRRCHANGED = NEXT.noVRR != m_gates.noVRR;
+    LOG(Log::DEBUG, "{}: self-gates {} -> {}", tag(), gatesName(m_gates), gatesName(NEXT));
+    m_gates = NEXT;
+
+    // the lock and the candidate both read gates(): set first, then apply
+    MON->updateStereoCursorLock();
+    MON->recheckSolitary();
+    g_pHyprRenderer->damageMonitor(MON);
+
+    if (VRRCHANGED) {
+        g_pEventLoopManager->doLater([ref = m_monitor] {
+            if (const auto M = ref.lock(); M && M->m_enabled)
+                Config::monitorRuleMgr()->ensureVRR(M);
+        });
+    }
+}
+
+void CWeaveController::queueGateUpdate() {
+    g_pEventLoopManager->doLater([ref = m_monitor] {
+        if (const auto M = ref.lock(); M && M->m_srWeave)
+            M->m_srWeave->updateGates();
+    });
 }
 
 bool CWeaveController::wantsContinuousFrames() const {
@@ -748,10 +803,10 @@ std::string CWeaveController::describe(bool json) const {
     const char* LENS   = lensName(m_status.lens);
     if (json)
         return std::format("\n    \"srHelper\": \"{}\",\n    \"srHelperPid\": {},\n    \"srHelperState\": \"{}\",\n    \"srWeaving\": {},\n    \"srLensRequested\": {},\n    "
-                           "\"srLens\": \"{}\",\n    \"srTracking\": {},\n    \"srPane\": \"{}x{}\",\n    \"srPanel\": \"{}x{}\",\n    \"srLosses\": {},",
+                           "\"srLens\": \"{}\",\n    \"srTracking\": {},\n    \"srPane\": \"{}x{}\",\n    \"srPanel\": \"{}x{}\",\n    \"srLosses\": {},\n    \"srGates\": \"{}\",",
                            HELPER, m_pid, REMOTE, m_state.weaving() ? "true" : "false", m_state.lensOnRequested() ? "true" : "false", LENS, m_status.tracking, m_pane.width,
-                           m_pane.height, m_status.panelWidth, m_status.panelHeight, m_state.consecutiveLosses());
-    return std::format("\n\tsr: helper {} (pid {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, losses {}{}", HELPER, m_pid, REMOTE,
+                           m_pane.height, m_status.panelWidth, m_status.panelHeight, m_state.consecutiveLosses(), gatesName(m_gates));
+    return std::format("\n\tsr: helper {} (pid {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, gates {}, losses {}{}", HELPER, m_pid, REMOTE,
                        m_state.weaving() ? "yes" : "no", m_state.lensOnRequested() ? "on" : "off", LENS, m_pane.width, m_pane.height, m_status.panelWidth, m_status.panelHeight,
-                       m_state.consecutiveLosses(), m_lastLoss.empty() ? "" : std::format(" (last: {})", m_lastLoss));
+                       gatesName(m_gates), m_state.consecutiveLosses(), m_lastLoss.empty() ? "" : std::format(" (last: {})", m_lastLoss));
 }

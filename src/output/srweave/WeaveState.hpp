@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <optional>
 
 namespace SrWeave {
     struct SWeavePolicy {
@@ -17,7 +18,34 @@ namespace SrWeave {
         int64_t backoffMaxMs   = 30000; //
         int64_t stableResetMs  = 60000; // a helper READY this long forgives the earlier losses
         int64_t stallMs        = 1000;  // a WEAVE unanswered this long means the helper is wedged
+        // VRR stays off this long after stereo content was last wanted, so a 3D film with short 2D
+        // interludes does not flip adaptive sync (a commit of its own) at every lens transition
+        int64_t vrrHoldMs = 10000;
     };
+
+    // What a stereo:sr monitor gives up so that a woven frame is right (docs/openxr/13-stereo-sr.md
+    // §5.4). All false is a plain monitor: hardware cursor, direct scanout, tearing and VRR as the
+    // user configured them.
+    struct SGateSet {
+        bool softwareCursor = false; // a HW cursor plane sits on top of the weave, split between the eyes
+        bool noScanout      = false; // no direct scanout, no solitary fast path (and so no tearing): the panes must be composited
+        bool noVRR          = false; // the weave's eye prediction targets a fixed refresh
+
+        bool any() const;
+        bool operator==(const SGateSet&) const = default;
+    };
+
+    // The gate set as a pure function of the weave state. `msSinceWant`: how long ago a frame last
+    // wanted 3D while the helper could weave; nullopt = never.
+    //   - cursor and scanout: held while weaving, while the lens request stands (the 2D frame that
+    //     withdraws it must be composited: it is the one that sends SET_LENS OFF), and for
+    //     lensOffDelayMs after the last want — which covers the on-delay window (gated from the
+    //     first frame that wants 3D, so the first woven frame never follows a scanout or a HW
+    //     cursor), a rise that was cancelled (no flapping under a fast toggle) and a lost helper
+    //     being respawned.
+    //   - VRR: the same, but released only max(lensOffDelayMs, vrrHoldMs) after the last want.
+    SGateSet    gatesFor(bool weaving, bool lensOnRequested, std::optional<int64_t> msSinceWant, const SWeavePolicy& policy);
+    const char* gatesName(const SGateSet& gates); // "none", "cursor,scanout,vrr", "vrr"
 
     enum eHelperPhase : uint8_t {
         HELPER_STOPPED = 0, // never spawned
@@ -73,6 +101,12 @@ namespace SrWeave {
         // a debounce timer is running: the caller should keep frames coming until it settles
         bool transitionPending() const;
 
+        // --- the self-gates (cursor, scanout, VRR) ---
+        SGateSet gates(int64_t nowMs) const;
+        // when gates(now) next changes without a frame (a hold running out); nullopt while it
+        // depends on frames (weaving, a lens request standing) or nothing is held
+        std::optional<int64_t> nextGateChangeAtMs(int64_t nowMs) const;
+
         // --- weave flow control ---
         void   onWeaveSent(int64_t nowMs);
         void   onWeaveDone();
@@ -86,12 +120,14 @@ namespace SrWeave {
         int64_t             m_readySince  = 0;
         int64_t             m_nextSpawnAt = 0;
 
-        bool                m_weaving     = false;
-        bool                m_lensOn      = false;
-        bool                m_haveWant    = false; // m_wantSince is valid
-        int64_t             m_wantSince   = 0;
-        bool                m_haveUnwant  = false; // m_unwantSince is valid
-        int64_t             m_unwantSince = 0;
+        bool                m_weaving      = false;
+        bool                m_lensOn       = false;
+        bool                m_haveWant     = false; // m_wantSince is valid
+        int64_t             m_wantSince    = 0;
+        bool                m_haveUnwant   = false; // m_unwantSince is valid
+        int64_t             m_unwantSince  = 0;
+        bool                m_haveLastWant = false; // m_lastWantAt is valid
+        int64_t             m_lastWantAt   = 0;     // the last frame that wanted 3D and could weave
 
         std::deque<int64_t> m_sentAt;
     };
