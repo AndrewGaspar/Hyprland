@@ -9,6 +9,7 @@
 #include <random>
 #include <pango/pangocairo.h>
 #include "OpenGL.hpp"
+#include "../helpers/realtime/Realtime.hpp"
 #include "../desktop/view/window/WindowPresentation.hpp"
 #include "Renderer.hpp"
 #include "SceneResources.hpp"
@@ -1189,6 +1190,9 @@ const std::array<std::string, SH_FRAG_LAST> FRAG_SHADERS = {
 };
 
 bool CHyprOpenGLImpl::initShaders(const std::string& path) {
+    // a one-off CPU burst on the first frame: not on the realtime budget (docs/openxr/14-realtime-scheduling.md)
+    Realtime::CScopedNormalPolicy rtGuard("shader init");
+
     auto              shaders = makeShared<SPreparedShaders>();
     static const auto PCM     = CConfigValue<Config::INTEGER>("render:cm_enabled");
 
@@ -2877,7 +2881,9 @@ WP<CShader> CHyprOpenGLImpl::getShaderVariant(ePreparedFragmentShader frag, cons
     auto  it       = variants.find(variant);
 
     if (it == variants.end()) {
-        auto shader = makeShared<CShader>();
+        // a lazy compile can take tens of ms of CPU: run it at SCHED_OTHER (docs/openxr/14-realtime-scheduling.md)
+        Realtime::CScopedNormalPolicy rtGuard("shader compile");
+        auto                          shader = makeShared<CShader>();
 
         LOG(Log::INFO, "compiling feature set {} (TFs {} -> {}) for {}", variant.features, sc<int>(variant.sourceTF), sc<int>(variant.targetTF), FRAG_SHADERS[frag]);
 
