@@ -2339,7 +2339,7 @@ TEST_CASE(stereoSrSameFrameAndReweave) {
     // a toast (the "started without start-hyprland" one when this case runs first) damages the
     // monitor while it is up: no re-weave under it
     getFromSocket("/dismissnotify");
-    EXPECT(monitorField(SR_MON, "srProtocol"), std::string("2"));
+    EXPECT(monitorField(SR_MON, "srProtocol"), std::string("3"));
     ASSERT(fakeAlive(monitorField(SR_MON, "srHelperPid")), true);
 
     OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
@@ -2674,4 +2674,127 @@ TEST_CASE(stereoSrMissingHelperNotifiesOnce) {
     const auto NEEDLE = std::format("Glasses-free 3D on {}:", SR_MON);
     EXPECT(liveNotifications(NEEDLE), 1);
     EXPECT(liveNotifications(NEEDLE + " the weave helper keeps failing (cannot start"), 1);
+}
+
+// stereoSrAntiCrosstalk — stereo_sr:act_* (docs/openxr/13-stereo-sr.md §5.8). The fake helper runs the
+// real helper's override logic over a pretend runtime (its own values: dynamic, 0.025, 0.01) that
+// drops coefficients every 30 weaves, as a configuration reload does. Pinned on a still scene, where
+// frames only re-weave: a change reaches the same helper process, holds, and going back to the default
+// restores what the runtime had; a helper from before the messages and a runtime without the
+// coefficients both keep weaving.
+TEST_CASE(stereoSrAntiCrosstalk) {
+    constexpr const char* SR_MON = "HYPRTEST-SR";
+    const std::string     FAKE   = binaryDir + "/../tools/hypxr-srweave/hypxr-srweave-fake";
+    if (access(FAKE.c_str(), X_OK) != 0) {
+        NLog::log("{}{} not built: skipping the stereo:sr anti-crosstalk case", Colors::YELLOW, FAKE);
+        return;
+    }
+
+    const auto field  = [&](const char* key) { return monitorField(SR_MON, key); };
+    const auto srWait = [&](const char* key, const std::string& want, int seconds = 5) {
+        for (int i = 0; i < seconds * 20; ++i) {
+            if (field(key) == want)
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        NLog::log("{}{} stayed '{}' (wanted '{}')", Colors::YELLOW, key, field(key), want);
+        return false;
+    };
+    const auto num = [&](const char* key) -> long long {
+        try {
+            return std::stoll(field(key));
+        } catch (...) { return -1; }
+    };
+    const auto act   = [](const char* values) { return getFromSocket(std::format("/eval hl.config({{ stereo_sr = {{ {} }} }})", values)); };
+    const auto setup = [&](const char* mode) {
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        waitForMonitorPresent(SR_MON, false);
+        if (getFromSocket(std::format("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', '{}')", mode)) != "ok" || declareMonitor(SR_MON, CONTROL_MODE, "sr") != "ok" ||
+            getFromSocket(std::format("/output create headless {}", SR_MON)) != "ok")
+            return false;
+        return waitForMonitorPresent(SR_MON, true) && srWait("srHelper", "ready", 8);
+    };
+    const auto openStereo   = [&](SWindowClient& client, int before) { return client.waitForWindow(before) && srWait("srWeaving", "true", 8); };
+    const auto keepsWeaving = [&](const std::string& pid) {
+        const auto BEFORE = num("srFramesWoven");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        return num("srFramesWoven") >= BEFORE + 20 && field("srHelperPid") == pid && field("srLosses") == "0";
+    };
+
+    OK(getFromSocket(std::format("/eval hl.config({{ stereo_sr = {{ helper = '{}', lens_on_delay_ms = 100, lens_off_delay_ms = 800 }} }})", FAKE)));
+    CScopeGuard guard = {[&]() {
+        Tests::killAllWindows();
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        getFromSocket("/eval hl.env('HYPXR_SRWEAVE_FAKE_MODE', 'ok')");
+        getFromSocket("/dismissnotify");
+        act("helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, act_mode = 'default', act_static = -1, act_dynamic = -1");
+    }};
+    OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
+
+    ASSERT(setup("ok"), true);
+    getFromSocket("/dismissnotify");
+    EXPECT(field("srProtocol"), std::string("3"));
+    // nothing overridden: the runtime's own values, known before the first weave
+    EXPECT(srWait("srActStatus", "ok"), true);
+    EXPECT(field("srActModeRequested"), std::string("default"));
+    EXPECT(field("srActStaticRequested"), std::string("null"));
+    EXPECT(field("srActMode"), std::string("dynamic"));
+    EXPECT(field("srActStatic"), std::string("0.0250"));
+    EXPECT(field("srActDynamic"), std::string("0.0100"));
+
+    {
+        OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+        const int     BEFORE = Tests::windowCount();
+        SWindowClient client;
+        ASSERT(openStereo(client, BEFORE), true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the scene is still from here on
+        const auto PID = field("srHelperPid");
+
+        OK(act("act_static = 0.1"));
+        EXPECT(srWait("srActStatic", "0.1000"), true);
+        EXPECT(field("srActStaticRequested"), std::string("0.1000"));
+        EXPECT(field("srActStaticOwn"), std::string("0.0250"));
+        EXPECT(field("srActDynamic"), std::string("0.0100"));
+        EXPECT(field("srActMode"), std::string("dynamic"));
+
+        // still in effect after several reloads of the pretend runtime
+        for (int i = 0; i < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            EXPECT(field("srActStatic"), std::string("0.1000"));
+        }
+
+        OK(act("act_mode = 'static', act_static = 0.2, act_dynamic = 0.05"));
+        EXPECT(srWait("srActMode", "static") && srWait("srActStatic", "0.2000") && srWait("srActDynamic", "0.0500"), true);
+        EXPECT(field("srActModeOwn"), std::string("dynamic"));
+        EXPECT(field("srActStaticOwn"), std::string("0.0250"));
+        EXPECT(getFromSocket("/monitors").contains("sr anti-crosstalk: mode static (requested static, runtime's own dynamic), static 0.2000"), true);
+        OK(act("act_mode = 'off'"));
+        EXPECT(srWait("srActMode", "off"), true);
+
+        // out of range is refused by the config, and changes nothing
+        EXPECT(act("act_static = 0.6") != "ok", true);
+        EXPECT(field("srActStatic"), std::string("0.2000"));
+
+        OK(act("act_mode = 'default', act_static = -1, act_dynamic = -1"));
+        EXPECT(srWait("srActMode", "dynamic") && srWait("srActStatic", "0.0250") && srWait("srActDynamic", "0.0100"), true);
+        EXPECT(field("srActModeRequested"), std::string("default"));
+        EXPECT(keepsWeaving(PID), true);
+        Tests::killAllWindows();
+    }
+
+    // a helper from before SET_ACT (it exits if it gets one), and a runtime without the coefficients:
+    // the overrides are reported as not in effect, and nothing is lost
+    OK(act("act_mode = 'static', act_static = 0.1"));
+    for (const auto& [mode, protocol, status] : {std::tuple{"rev2", "2", "helper too old"}, std::tuple{"noact", "3", "refused: static"}}) {
+        ASSERT(setup(mode), true);
+        EXPECT(field("srProtocol"), std::string(protocol));
+        OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+        const int     BEFORE = Tests::windowCount();
+        SWindowClient client;
+        ASSERT(openStereo(client, BEFORE), true);
+        EXPECT(srWait("srActStatus", status), true);
+        EXPECT(field("srActStatic"), std::string("null"));
+        EXPECT(keepsWeaving(field("srHelperPid")), true);
+        Tests::killAllWindows();
+    }
 }
