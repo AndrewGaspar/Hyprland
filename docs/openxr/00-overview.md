@@ -58,6 +58,7 @@ Runtimes exercised: **Monado** (including its null compositor for headless testi
 | `10-view-dependent-surfaces.md` | experimental implementation and staged contract for head-tracked “portal” Wayland surfaces: the landed protocol/compositor/native demo, surface-relative eye points, timing/sample association, pair-latched SBS, Wine integration, security, nesting, and acceptance tests |
 | `11-handoff-2026-08.md` | exact cross-repository source/deployment state after the August 2026 portal, Meta compatibility, recorder-control, and HUD-key work; pending attended checks and restart commands |
 | `12-porting-to-0.57.md` | rules learned forward-porting onto upstream 0.57: Lua-only config surface, `hyprctl keyword` → `eval`, the context-explicit renderer (and the `bindFB` pitfall), the `CWindow` split, logging/IPC moves, dependency + container refresh, and the tests to run after every port |
+| `14-realtime-scheduling.md` | realtime CPU scheduling for the compositor main thread, the OpenXR frame thread and the `stereo:sr` weave helper: rtkit / `RLIMIT_RTPRIO`, reset-on-fork, the `RLIMIT_RTTIME` + SIGXCPU safety net, `misc:realtime_scheduling`, measurements and live checks |
 
 A ready-to-copy Lua config with every variable, several `hl.xr_monitor` declarations, and example
 binds lives at `example/openxr.lua`. For the XREAL Air 2 Ultra as a 3DoF display, see
