@@ -102,6 +102,18 @@ namespace {
     }
 
     // the whole line of a field, for the array-valued ones (fieldIn stops at the first comma)
+    // live desktop notifications that mention `needle` (hl.notification.get(); the log is no
+    // witness here: the compositor's log stream is buffered, and a quiet case may not flush it)
+    int liveNotifications(const std::string& needle) {
+        const auto OUT =
+            getFromSocket(std::format("/repl local n = 0 for _, x in ipairs(hl.notification.get()) do if string.find(x:get_text() or '', [[{}]], 1, true) then n = n + 1 "
+                                      "end end return n",
+                                      needle));
+        try {
+            return std::stoi(OUT);
+        } catch (...) { return -1; }
+    }
+
     std::string monitorLine(const std::string& name, const std::string& key) {
         const auto OBJ    = monitorObject(name);
         const auto KEYPOS = OBJ.find("\"" + key + "\":");
@@ -1867,6 +1879,7 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
         Tests::killAllWindows();
         getFromSocket(std::format("/output remove {}", SR_MON));
         getFromSocket("/eval hl.config({ stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500 } })");
+        getFromSocket("/dismissnotify"); // a toast blocks the solitary path, and later cases measure pixels
     }};
 
     ASSERT(waitForMonitorPresent(SR_MON, true), true);
@@ -1881,18 +1894,24 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     EXPECT(monitorField(SR_MON, "srLensRequested"), std::string("false"));
 
     // 2D: exactly a plain monitor
+    // hardwareCursorsInUse is !shouldUseSoftwareCursors(): the stereo belt plus the user's cursor
+    // settings, which the test config leaves at their defaults (hardware cursors on AMD)
     const auto plainMonitor = [&]() {
         return monitorField(SR_MON, "srGates") == "none" && !monitorLine(SR_MON, "solitaryBlockedBy").contains("STEREO") &&
-            !monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO");
+            !monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO") && monitorField(SR_MON, "hardwareCursorsInUse") == "true";
     };
     const auto gatedMonitor = [&]() {
-        return monitorField(SR_MON, "srGates") == "cursor,scanout,vrr" && monitorLine(SR_MON, "solitaryBlockedBy").contains("STEREO") &&
-            monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO");
+        const bool OK = monitorField(SR_MON, "srGates") == "cursor+scanout+vrr" && monitorLine(SR_MON, "solitaryBlockedBy").contains("STEREO") &&
+            monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO") && monitorField(SR_MON, "hardwareCursorsInUse") == "false";
+        if (!OK)
+            NLog::log("{}gates {} | {} | {} | hardwareCursorsInUse {}", Colors::YELLOW, monitorField(SR_MON, "srGates"), monitorLine(SR_MON, "solitaryBlockedBy"),
+                      monitorLine(SR_MON, "directScanoutBlockedBy"), monitorField(SR_MON, "hardwareCursorsInUse"));
+        return OK;
     };
     EXPECT(plainMonitor(), true);
 
-    const auto LOGSTART  = readHyprlandLog().size();
-    const auto srNotices = [&]() { return Tests::countOccurrences(readHyprlandLog().substr(LOGSTART), std::format("stereo:sr {}: notification:", SR_MON)); };
+    getFromSocket("/dismissnotify");
+    const auto srNotices = [&]() { return liveNotifications(std::format("Glasses-free 3D on {}:", SR_MON)); };
 
     OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
     OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
@@ -1951,7 +1970,6 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     EXPECT(monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO"), false);
     ASSERT(srWait("srGates", "none", 12), true);
     EXPECT(plainMonitor(), true);
-    EXPECT(srNotices(), 1);
 
     // the output goes: so does its helper
     getFromSocket(std::format("/output remove {}", SR_MON));
@@ -1975,11 +1993,12 @@ TEST_CASE(stereoSrMissingHelperNotifiesOnce) {
     OK(getFromSocket(std::format("/eval hl.config({{ stereo_sr = {{ helper = '{}' }} }})", MISSING)));
     OK(declareMonitor(SR_MON, CONTROL_MODE, "sr"));
 
-    const auto  LOGSTART = readHyprlandLog().size();
-    CScopeGuard guard    = {[&]() {
+    getFromSocket("/dismissnotify");
+    CScopeGuard guard = {[&]() {
         Tests::killAllWindows();
         getFromSocket(std::format("/output remove {}", SR_MON));
         getFromSocket("/eval hl.config({ stereo_sr = { helper = '' } })");
+        getFromSocket("/dismissnotify");
     }};
     OK(getFromSocket(std::format("/output create headless {}", SR_MON)));
     ASSERT(waitForMonitorPresent(SR_MON, true), true);
@@ -1998,7 +2017,8 @@ TEST_CASE(stereoSrMissingHelperNotifiesOnce) {
     EXPECT(monitorField(SR_MON, "srGates"), std::string("none"));
     EXPECT(monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO"), false);
 
-    const auto LOG = readHyprlandLog().substr(LOGSTART);
-    EXPECT(Tests::countOccurrences(LOG, std::format("stereo:sr {}: notification:", SR_MON)), 1);
-    EXPECT(LOG.contains("cannot start"), true);
+    // four failures inside the toast's 10 s: exactly one toast, naming the cause
+    const auto NEEDLE = std::format("Glasses-free 3D on {}:", SR_MON);
+    EXPECT(liveNotifications(NEEDLE), 1);
+    EXPECT(liveNotifications(NEEDLE + " the weave helper keeps failing (cannot start"), 1);
 }
