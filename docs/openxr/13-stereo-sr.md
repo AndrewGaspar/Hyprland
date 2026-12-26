@@ -1,8 +1,9 @@
 # `stereo:sr` — glasses-free 3D on a LeiaSR panel (Samsung Odyssey 3D G90XF)
 
-Status: **design (Phase A), standalone helper (Phase B), compositor integration (Phase C, §13).**
-Phase C is built and tested headless; the first live run on the panel is the user's (§13.4). Where
-the design sections below differ from what was built, an "As built" note says so. §14 is the user
+Status: **design (Phase A), standalone helper (Phase B), compositor integration (Phase C, §13),
+captures (§13.6), same-frame present and re-weave (§13.7).** Phase C is built and tested headless;
+the first live run on the panel is the user's (§13.4). Where the design sections below differ from
+what was built, an "As built" note says so. §14 is the user
 guide. Background research, the Windows stack, the EULA position and the hardware facts are in
 `~/.cache/hypxrland-logs/odyssey3d/research.md`; this page is the engineering contract.
 
@@ -174,7 +175,7 @@ Framing: one message per packet, ≤ 4096 bytes, ≤ 4 fds. A 16-byte header
 | field | type | meaning |
 |---|---|---|
 | magic | u32 | `0x52535848` (`"HXSR"` little-endian) |
-| version | u16 | protocol major, 1 |
+| version | u16 | protocol major (wire format), 1 |
 | type | u16 | message type |
 | size | u32 | payload bytes after the header (= packet length − 16) |
 | seq | u32 | sender's sequence number (diagnostics only) |
@@ -184,7 +185,12 @@ the code is `src/output/srweave/SrWeaveProtocol.{hpp,cpp}`, shared verbatim by b
 unit-tested in `tests/output/SrWeaveProtocol.cpp`). Strings are u16 length + bytes, capped at 256.
 
 Compatibility rules: a major version mismatch is refused (the helper sends `STATUS{FAILED,
-VERSION_MISMATCH}` and closes). Within a major version a payload may grow at the end: decoders read
+VERSION_MISMATCH}` and closes). *As built (§13.7):* features within the major are a **revision**,
+negotiated once: `HELLO.protoMin..protoMax` is the range of revisions the client speaks,
+`STATUS.protocol` is the one the helper picked (the highest both speak, `negotiateRevision`), and
+a range with nothing in common is the mismatch. Revision 1 is the Phase C protocol; revision 2 adds
+`WEAVE_INPUT_UNCHANGED`. A revision-2 compositor works with a revision-1 helper (it just never sets
+the flag), so a helper binary that was not rebuilt keeps working. Within a major version a payload may grow at the end: decoders read
 the fields they know and ignore trailing bytes; a payload *shorter* than the fields the decoder knows
 is an error. Unknown message types are skipped (their fds closed). Every fd a message carries is
 declared by a flag or a count in that message; an fd count that does not match is a protocol error
@@ -200,7 +206,7 @@ Messages (C = compositor/client, H = helper):
 | 4 `IMPORT_BUFFER` | C→H | bufferId u32, role u16, width/height u32, fourcc u32, modifier u64, planes u16, {offset u32, stride u32}[planes] (≤ 4) | `planes` dmabuf fds |
 | 5 `IMPORT_RESULT` | H→C | bufferId u32, status i32, message str | 0 |
 | 6 `RELEASE_BUFFER` | C→H | bufferId u32 | 0 |
-| 7 `WEAVE` | C→H | frameId u64, inputId u32, outputId u32, layerId u32 (0 = none), flags u32 (`HAS_ACQUIRE_FENCE`, `LAYER_UNCHANGED`), originX/Y i32, targetPresentNs u64 (`CLOCK_MONOTONIC`, 0 = none) | acquire sync_file iff `HAS_ACQUIRE_FENCE` |
+| 7 `WEAVE` | C→H | frameId u64, inputId u32, outputId u32, layerId u32 (0 = none), flags u32 (`HAS_ACQUIRE_FENCE`, `LAYER_UNCHANGED`, rev 2: `INPUT_UNCHANGED`), originX/Y i32, targetPresentNs u64 (`CLOCK_MONOTONIC`, 0 = none) | acquire sync_file iff `HAS_ACQUIRE_FENCE` |
 | 8 `WEAVE_DONE` | H→C | frameId u64, outputId u32, status i32, flags u32 (`HAS_RELEASE_FENCE`, `WOVEN`), cpuUs u32, horizonUs u32, tracking u16 | release sync_file iff `HAS_RELEASE_FENCE` |
 | 9 `SET_LENS` | C→H | want u16 (`OFF`, `ON`) | 0 |
 | 10 `SET_PARAMS` | C→H | mask u32, contrast f32, actMode u32, phaseAdjust f32, simulated viewer: enabled u16 + left/right xyz f32 | 0 |
@@ -214,7 +220,8 @@ allowed by the command line — the compositor passes `--allow-lens`, the self-t
 
 The compositor never waits for a reply on the main thread. Each request it sends is bounded by the
 rings (at most one outstanding `WEAVE` per output slot); replies are handled when the socket becomes
-readable. The helper may block (it is single-purpose and single-threaded), but answers every `WEAVE`
+readable. *As built (§13.7):* one exception, bounded: a weaving frame waits up to
+`stereo_sr:present_wait_us` for its own `WEAVE_DONE`, and stops waiting while the helper is late. The helper may block (it is single-purpose and single-threaded), but answers every `WEAVE`
 with exactly one `WEAVE_DONE`, an error status included.
 
 ## 5. Buffers, formats, synchronization, presentation
@@ -277,6 +284,17 @@ step is `renderTexturePrimitive` of the woven dma-buf over the whole output, ins
 whose fence has signalled (it polls it), so nothing blocks. Captures never read the scanout: every
 monitor capture and mirror reads the monitor's mirror buffer, which a weaving frame fills with the
 left eye by default (§13.6).
+
+*As built (§13.7), replacing C1:* **same frame, by blit**, and **re-weave**. A weaving frame sends
+its `WEAVE` right after the pack, waits (bounded) for the `WEAVE_DONE`, and draws the woven output
+into the scanout buffer behind the helper's release fence as a **GPU** wait (`eglWaitSyncKHR` on the
+imported sync_file). The frame's own render fence, which is the output's KMS in-fence, therefore
+covers the weave, and the woven frame of tick N is on the panel at vblank N+1. A late helper means
+the previous weave is shown (C1's behaviour, one refresh behind), and after three late answers in a
+row the frame stops waiting until an answer arrives in time again. An undamaged weaving frame
+composites nothing: it re-weaves the last packed input for the eyes' new position
+(`WEAVE_INPUT_UNCHANGED`). C2's direct scanout of the woven buffer is not needed for the latency;
+it would only save the 4K present blit.
 
 Two implementation stages, both non-blocking:
 
@@ -362,7 +380,8 @@ by the helper (`SET_LENS` → `srLensEnable/Disable` on a lens handle created wi
   *As built:* stricter. `SET_LENS ON` is sent only after a woven frame has actually been presented,
   and `SET_LENS OFF` only after a 2D frame has (`CWeaveState::endFrame`). With C1 the first woven
   frame is one refresh after weaving starts, so the lens follows the image by about one refresh in
-  both directions.
+  both directions. With the same-frame present (§13.7) the first weaving frame normally shows its
+  own weave, so the lens request goes out one refresh earlier.
 - **Truth.** The helper reports the actual state from `SR_EVENT_TYPE_LENS_ON/OFF` system events in
   `STATUS.lens`; the compositor never polls (`srLensIsEnabled` costs ~10 ms per call — LeiaSR-Runtime
   issue #4). `hyprctl monitors` shows `sr: {state, lens, tracking, weaving, horizonUs}`.
@@ -446,9 +465,9 @@ hl.monitor({ output = "DP-4", mode = "3840x2160@60", position = "2560x0", scale 
 New options, section `stereo_sr` (`MS<…>("stereo_sr:…")` in `ConfigValues.cpp`, read on the main
 thread into atomics — no string reads on a hot path):
 
-*As built (Phase C)*: five options. The delays and `capture` are read every frame and apply live.
-`view_scale` applies when the rings are next built (helper restart, or the monitor disabled and
-re-enabled), and `helper` at the next spawn.
+*As built*: seven options. The delays, `capture` (§13.6), `present_wait_us` and `reweave`
+(§13.7) are read every frame and apply live. `view_scale` applies when the rings are next built
+(helper restart, or the monitor disabled and re-enabled), and `helper` at the next spawn.
 
 | option | type | default | meaning |
 |---|---|---|---|
@@ -457,6 +476,8 @@ re-enabled), and `helper` at the next spawn.
 | `lens_off_delay_ms` | int | 1500 (0–60000) | hysteresis, §6 |
 | `view_scale` | float | 0.0 (0–1) | per-eye view size as a fraction of the panel; 0 = the runtime's recommendation (§2.1) |
 | `capture` | `2d` \| `sbs` \| `woven` | `2d` | what screenshots, screen sharing and mirrors of the panel get while it weaves (§13.6) |
+| `present_wait_us` | int | 4000 (0–16000) | how long a weaving frame waits for its own weave before it shows the previous one; 0 = always the previous one (C1, one refresh behind) (§13.7) |
+| `reweave` | bool | true | an undamaged weaving frame re-weaves the last composite instead of compositing both eyes again; false = the Phase C behaviour (§13.7) |
 
 Designed, not built yet: `contrast` (`srWeaverSetContrast`), `phase_adjust`
 (`srWeaverSetPhaseCenterAdjust`, 0.5 swaps the eyes), `notify`.
@@ -466,8 +487,11 @@ rule). *As built*, `hyprctl monitors` shows these for sr monitors only, as flat 
 `stereo*` fields rather than an `sr` object:
 - JSON: `srHelper` (stopped/starting/ready/backoff/disabled), `srHelperPid`, `srHelperState` (the
   helper's own state), `srWeaving`, `srLensRequested`, `srLens` (what the helper reports),
-  `srTracking`, `srPane`, `srPanel`, `srLosses`;
-- text: one `sr:` line with the same information plus the last loss reason.
+  `srTracking`, `srPane`, `srPanel`, `srLosses`; since §13.7 also `srProtocol` (the negotiated
+  revision), `srFramesWoven`, `srSameFrame`, `srReweaves` (counters since the monitor came up),
+  `srLateStreak` and `srRttUs` (the latest `WEAVE` → `WEAVE_DONE`);
+- text: one `sr:` line with the same information plus the last loss reason, and an `sr frames:` line
+  with the counters.
 
 ## 9. GPU selection — and not waking the NVIDIA dGPU
 
@@ -542,10 +566,11 @@ Integration (Phase C):
    levers. GPU timings for the weave itself are in §12. *After Phase C*, the levers in order of
    payoff:
    - (a) re-weave without re-compositing when nothing is damaged. The eyes move every frame, but the
-     desktop mostly does not, so the last input slot can be woven again.
+     desktop mostly does not, so the last input slot can be woven again. **Done (§13.7).**
    - (b) a direct pack from a solitary fullscreen SBS client buffer into the weave input, skipping
      both composites. This is the game and mpv case.
-   - (c) C2: present by direct scanout of the woven buffer.
+   - (c) C2: present by direct scanout of the woven buffer. The latency half is done without it
+     (§13.7: same frame by blit); what is left is the 4K blit.
    - (d) a per-pane render scale in the renderer.
 5. **HW cursor in bypass.** Locked to software in v1 to avoid flips at lens transitions.
 6. **Multiple SR panels / hotplug of the panel to another connector.** v1: one panel. *As built*, the
@@ -657,6 +682,8 @@ One frame on a `stereo:sr` monitor:
    slot, and `WEAVE{input, free output, fence, target = now + 2 refreshes}` goes to the helper.
 6. `framePresented(woven)` turns the lens debounce into `SET_LENS` commands (§6 as built).
 
+§13.7 changed steps 3–5; the frame as built now is in §13.7.
+
 ### 13.2 Code review notes folded in
 
 - **Output identification:** by rule plus native mode, never by connector (§7 as built).
@@ -766,6 +793,20 @@ toggle the rule to `stereo = "off"` and back.
 7. Close or move the content off DP-4: after about 1.5 s you should see 2D and the lens off, with
    `lens OFF (a 2D frame on screen)` in the log.
 
+Same-frame present and re-weave (§13.7):
+- With 3D on and the desktop still, `hyprctl monitors` shows the `sr frames:` line with `woven`
+  and `same frame` rising together at the refresh rate and `re-weaves` close to them, and
+  `last answer` about 300 µs. Moving the mouse or playing a video drops the re-weave rate (those
+  frames composite).
+- Judge latency against Phase C by moving a stereo window or the cursor quickly with
+  `stereo_sr:present_wait_us = 4000` versus `0` (0 is the old one-refresh-behind path), and with
+  `stereo_sr:reweave = false` (always composite). The weave's prediction horizon is now about one
+  refresh, not two; the helper log's `horizon` should show about 16 ms at 60 Hz.
+- Watch for anything stale or torn under head motion with the desktop still (a re-weave shows the
+  last composite for the new eye position; nothing else should move).
+- At 165 Hz over DP, if the helper misses the 4 ms budget, `late in a row` appears on the
+  `sr frames:` line and the frames fall back to one behind. Report the `last answer` figure.
+
 Lens release on a helper crash (the one thing only the live panel can show):
 8. With 3D on (step 6), read the PID from the `sr:` line of `hyprctl monitors` (or `srHelperPid` in
    `hyprctl -j monitors`). Check it is the helper: `readlink /proc/PID/exe` must end in
@@ -809,9 +850,24 @@ Captures while 3D is on (§13.6; keep the stereo content on DP-4 and the lens on
 
 ### 13.5 Known limitations (v1)
 
-- **The second composite is paid on every weaving frame**, even an undamaged one. A weaving monitor
-  repaints every vblank: weave results depend on eye position. See §11 item 4 for the levers; the
-  first to take is re-weaving the last input.
+- ~~**The second composite is paid on every weaving frame**, even an undamaged one.~~ Fixed in
+  §13.7: an undamaged weaving frame re-weaves the last composite. A damaged weaving frame still
+  composites both eyes in full (the pack copies whole panes), so a playing video or a game pays two
+  composites every frame; that is §11 item 4 (b) and (d).
+- ~~**The woven output is one refresh behind.**~~ Fixed in §13.7: a weaving frame shows its own
+  weave, unless the helper misses `stereo_sr:present_wait_us`.
+- **A weaving frame waits on the CPU for the helper's answer** (§13.7: about 0.3 ms, bounded by
+  `present_wait_us`, and skipped while the helper is late). It is the one place the compositor
+  waits for the helper.
+- **The woven frame is still blitted** into the scanout buffer (a 4K copy per weaving frame), not
+  scanned out directly (C2, §11 item 4 (c)).
+- **The weave now sits inside the frame's GPU time** (about 1.7 ms at 4K on the 890M): the flip
+  waits for it. That is fine at 60 Hz, but tight at 165 Hz on a frame that also composites both
+  eyes. `present_wait_us = 0` restores the pipelined Phase C timing.
+- **No re-weave while the output is mirrored or captured through a copy FB** (`needsACopyFB`).
+  Every frame composites both eyes then, so the capture stays fresh.
+- **The same-frame path needs `EGL_ANDROID_native_fence_sync`.** Without it, frames are shown one
+  refresh behind, as in Phase C. It has not been verified on NVIDIA (§13.7).
 - **The `stereo:sbs` self-gates hold for the whole life of the rule:** software cursor, no direct
   scanout, no tearing, even in 2D. VRR is off for the life of the rule as well.
 - **Captures of a weaving SR monitor are one eye by default** (the left), not the 3D picture. Set
@@ -860,9 +916,13 @@ disparity), and nothing could capture 3D. Container check on the base commit 344
 frame's capture was the right eye (§13.3).
 
 **As built.** A frame that composited both eyes (`weavesOffscreen` and `stereoPaneFBs` not empty)
-skips the stock copy. The SR branch of `end()` calls `CHyprOpenGLImpl::saveStereoSrMirror` before
-the present blit, so the helper's acquire fence also covers its read of the woven slot.
-`stereo_sr:capture` picks the picture; `SrWeave::captureModeFor` is gtested:
+skips the stock copy. The SR branch of `end()` calls `CHyprOpenGLImpl::saveStereoSrMirror` after
+`takePresent` and its GPU wait on the helper's release fence (§13.7), and before the present blit.
+A `woven` capture therefore reads the output this frame presents, finished, and the same-frame
+present is unaffected by a capture. The read of that output slot is ordered exactly like the
+present blit's: the fence of the later frame that hands the slot back to the helper covers both.
+(Before the same-frame present, the copy ran before the frame's own acquire fence, which covered it
+the same way.) `stereo_sr:capture` picks the picture; `SrWeave::captureModeFor` is gtested:
 
 | value | the capture | cost while capturing |
 |---|---|---|
@@ -885,14 +945,143 @@ Nothing is rendered when nobody captures, and 2D frames are untouched (the stock
   HDR SDR-mods MRT), `finishStereoPane` leaves it on pane 0 for `stereo:sr`. `2d` captures read it
   and `sbs` uses it for the left half. This edge is untested: it needs SDR modifications on an HDR
   output (SR is SDR-only, §1) or `keep_unmodified_copy = 1`.
-- **For the re-weave work (§11 item 4a):** captures hold the most recent composite. A frame that
-  re-weaves without compositing should leave the mirror alone. Under `sbs`/`woven` the full-refresh
-  mark adds full damage to the next frame while such a capture is active, which forces a composite
-  per frame. That is wanted for `woven` (the weave changes every frame) and harmless for `sbs`.
+- **Re-weave (§13.7):** captures hold the most recent composite. While a capture or a mirror
+  needs the copy buffer (`needsACopyFB`), every weaving frame counts as changed, so it composites
+  both eyes and never re-weaves; the copy is never left behind a re-woven frame. Under
+  `sbs`/`woven` the full-refresh mark also adds full damage to the next frame. That is wanted for
+  `woven` (the weave changes every frame) and harmless for `sbs`.
 
 Tests: `stereoSrCaptureIsNotWoven` (§13.3), with the fake helper in `pattern` mode. That mode
 refuses non-LINEAR outputs, so the rings fall back to LINEAR, and paints every output it accepts
 with 1-pixel magenta/green columns, which no 2D picture contains.
+
+### 13.7 Same-frame present and re-weave (2026-12-25)
+
+Two §13.5 limitations, fixed on branch `sr-latency`.
+
+**Why Phase C was one refresh behind.** §4 said the compositor never waits for the helper, and C1
+presented only output slots whose release fence the CPU had already seen signalled. A frame's own
+weave cannot meet that rule: its `WEAVE_DONE` arrives about 0.3 ms after the send, and its fence
+signals about 1.7 ms after that. So C1 always showed the previous tick's weave, aimed at
+`now + 2 refreshes`. Neither half of the reason holds up against the Phase B numbers:
+- the CPU half is a bounded wait for an answer that takes 0.28 ms p50, 0.53 ms p95 (selftest
+  below);
+- the GPU half needs no CPU wait at all. GL can wait for a sync_file on the GPU (`eglWaitSyncKHR` on
+  an `EGL_SYNC_NATIVE_FENCE_ANDROID` sync imported from the fd).
+
+That wait goes into the same GL stream as the present blit. The frame's render fence, which
+`endRender` already hands to aquamarine as the KMS in-fence (`setExplicitInFence`), therefore covers
+the weave. Nothing in the commit path changes, and C2's direct scanout is not needed for the
+latency.
+
+**The frame as built now** (replaces §13.1 steps 3–5):
+1. `renderMonitor` reads, before `beginRender` takes the damage, whether anything changed: pending
+   damage, a forced full frame, damage blink, zoom, damage tracking off, or a mirror/capture copy FB
+   (no re-weave then, so captures stay fresh). `CWeaveController::beginFrame(want3D, changed)`
+   answers `WEAVE_FRAME_NONE` (2D), `FULL` or `REWEAVE` (`weaveFrameKind`, gtested).
+2. **FULL**: both panes are composited in full (a forced full frame), packed into a free input,
+   and handed over behind an EGL fence. **REWEAVE**: the damage is cleared and nothing is
+   composited. Frame callbacks still go out, as on any idle frame. The `WEAVE` names the last
+   packed input with `WEAVE_INPUT_UNCHANGED` (revision ≥ 2), plus the same kind of fence, which
+   still guards the output slot's earlier GL read. The re-weave source is the input the last FULL
+   frame packed. It is dropped when a frame stops weaving, when a FULL frame cannot pack or send,
+   and on any ring rebuild or loss. A re-weave never stacks a second reader on an input whose weave
+   is unanswered: that frame just shows the newest weave.
+3. `takePresent` waits up to `stereo_sr:present_wait_us` (4 ms) for this frame's `WEAVE_DONE`
+   (`ppoll` on the socket; anything else that arrives is handled as the event loop would). It then
+   picks the newest woven output, normally this frame's. The draw waits for that output's release
+   fence on the GPU and blits it over the whole output. A capture's mirror copy (§13.6) is drawn
+   between that wait and the blit.
+4. Three late answers in a row (`CWeaveState::onWeaveAnswered`, gtested) and frames stop waiting:
+   they show the newest finished weave, one refresh behind, until an answer arrives in time again.
+   A helper that is slow but alive therefore costs nothing per frame and is never treated as lost.
+   Stalls are still caught by the 1 s stall rule.
+5. `targetPresentNs` is the next vblank on the output's own clock (`m_events.presented`), plus one
+   refresh only when the frame is not waiting.
+6. Damage bookkeeping: weaving frames are scheduled every vblank, not damaged (the old
+   `damageMonitor` per frame is gone). The first 2D frame after weaving, or after a loss while
+   weaving, forces `DAMAGE_RING_PREVIOUS_LEN + 1` full frames, because every swapchain buffer holds
+   a woven image the damage ring knows nothing about (`CWeaveState::stoppedWeaving`, kept across a
+   loss).
+
+**Vendor neutrality.** The only capability the same-frame path needs is
+`EGL_ANDROID_native_fence_sync` (exposed by Mesa radeonsi/iris and by the NVIDIA EGL driver). The
+renderer passes it to `takePresent(gpuWait)`. Without it, the controller neither waits nor
+GPU-waits, and shows only outputs whose fence the CPU has seen signalled: Phase C's one-behind
+path. A sync import that fails at run time falls back to a 4 ms CPU poll, and then 2D for that one
+frame. Nothing is gated on the vendor.
+
+**Protocol.** Revision 2 (§4 as built). `WEAVE_INPUT_UNCHANGED` changes nothing in the real helper's
+weave. It is the client's statement that the input was not written, and the helper counts it
+(`exiting after N weaves, M of them re-weaves`) and checks it against the input it last wove
+(`--verbose`). The fake helper does the same check and logs a `[sr error]` line on a mismatch.
+
+**Measurements.**
+- Real helper, `hypxr-srweave-selftest --frames 300` (4K output, 890M/RADV, simulated viewer,
+  lens untouched, NVIDIA guard clean):
+  - 7680x2160 input, 299 re-weaves after one fresh frame: `WEAVE_DONE` p50/p95/max
+    282/529/755 µs, release fence 1711/2017/2988 µs;
+  - 3840x1080 input, alternating fresh and re-weave: 400/504 µs (fresh), 382/519 µs (re-weave),
+    release fence about 1.78 ms for both;
+  - a 4 ms budget was met by 300/300 answers in both runs;
+  - the re-woven output classifies as woven (12/12/40.6/33 %, as in §12).
+
+  The weave costs the same for a fresh input and an unchanged one.
+- Compositor, in the container (`stereoSrSameFrameAndReweave`: headless 1920x1080@60 SR output,
+  fake helper, one static `stereo sbs always` window, debug build, shared AMD iGPU; CPU is
+  utime+stime of the compositor process, GPU is its `drm-engine-gfx` from fdinfo, both per woven
+  frame over 2 s; two runs, the second in brackets):
+
+  | configuration | same-frame | re-weaves | CPU ms/frame | GPU ms/frame |
+  | --- | --- | --- | --- | --- |
+  | default (`present_wait_us = 4000`, `reweave = true`) | 120/120 | 120 (118) | 0.83 (0.92) | 0.23 (0.26) |
+  | `reweave = false` | 120/120 | 0 | 2.25 (2.33) | 1.25 (1.21) |
+  | `present_wait_us = 0`, `reweave = false` (the Phase C path) | 0/120 | 0 | 2.17 (2.00) | 1.21 (1.17) |
+  | fake helper 30 ms per weave | 0/120 | 120 (117) | 0.50 (1.00) | 0.23 (0.24) |
+
+  An undamaged weaving frame costs about a fifth of the compositor GPU time and about 40 % of its
+  CPU time (CPU is coarse: 10 ms ticks over 2 s). What is left is the 1080p present blit and bookkeeping. On the 4K panel the saved
+  composites are four times the pixels, so the gap widens.
+
+  The same-frame wait costs the compositor at most about 0.1–0.3 ms CPU per frame here, within the
+  tick noise. The fake answers only
+  after a CPU wait on the pack fence; the real helper answers after the submit.
+
+  With the cursor moving, every frame composites (40 woven, 0 re-weaves). The slow helper never
+  lost the output (`srLosses 0`, `srLateStreak 3`). Container numbers carry the shared-GPU caveat.
+- **Latency, frame timeline.** Phase C: tick N's scene was woven for `now + 2 refreshes` and shown
+  at vblank N+2. Now: woven for the next vblank and shown at N+1. That is one refresh less
+  scene-to-photon (16.7 ms at 60 Hz, 6.1 ms at 165 Hz), and half the eye-prediction horizon (about
+  16.6 ms instead of 33 ms at 60 Hz), so less prediction error under head motion.
+
+  The cost is on the GPU timeline: the frame's in-fence now also waits for the weave (about 1.7 ms at
+  4K on the 890M). At 60 Hz that fits easily. At 165 Hz, two 4K composites, the pack, the weave
+  and the blit must fit 6 ms on a damaged frame. A miss shows as a late flip, not a stall. If it
+  happens, `present_wait_us = 0` gives the old pipelined timing back.
+
+**Tests.**
+- gtests: 1957/1957 on the host (5 new: `RevisionNegotiation`, `ReweaveFlagRoundTrips`,
+  `ReweaveOnlyAnUnchangedSceneWithASource`, `StoppedWeavingIsOneFrameAndSurvivesALoss`,
+  `PresentWaitFallsBackAfterLateAnswers`).
+- hyprtester in the container (`--gpu amd`): the new `stereoSrSameFrameAndReweave` passes, and so do
+  15 of the other 16 `stereo*` cases. `stereoTaggedWindowSamplesOneHalfPerPane` case 5
+  (`stereoContent` after a second, plain window opens) fails in this environment. It fails the same
+  way, 3 of 3, on the unchanged base `3447e797d`, and that case runs no SR code.
+
+**To verify on the NVIDIA desktop** (RTX 5090 as the compositor's GPU, so the helper runs on
+NVIDIA too). None of this could be tested here, where NVIDIA nodes are off limits:
+1. The compositor log has no `Your GPU does not support explicit sync` and no
+   `waitForFenceOnGPU: eglCreateSyncKHR failed`. Then `srSameFrame` follows `srFramesWoven` in
+   `hyprctl -j monitors`. If `srSameFrame` stays 0, the one-behind fallback is in use, and the log
+   line says why.
+2. `hypxr-srweave-selftest --render-node /dev/dri/renderD<nvidia>`:
+   - the caps line shows `sync_import=true sync_export=true`;
+   - the imports succeed, with the tiled modifiers or the LINEAR retry;
+   - `send->WEAVE_DONE` stays well under 4 ms;
+   - the output is classified woven.
+3. The nvidia-drm commit takes the in-fence: no `Monitor state commit failed` with 3D on, and a woven
+   frame that follows the eyes without tearing. aquamarine sets `IN_FENCE_FD` through the same
+   `setExplicitInFence` the rest of the desktop uses, so nothing SR-specific is expected here.
 
 ## 14. User guide: glasses-free 3D on the Odyssey 3D
 
@@ -947,16 +1136,20 @@ hl.window_rule({ match = { class = "^(mpv)$" }, stereo = "sbs" })
 | `lens_off_delay_ms` | 1500 | how long it must be gone before the panel switches back |
 | `view_scale` | 0 | per-eye resolution as a fraction of the panel; 0 = Leia's recommendation (1920x1080 per eye). Try 1 if stereo text looks soft |
 | `capture` | `"2d"` | what screenshots and screen sharing of the monitor show while it is in 3D: `"2d"` the left eye (what a normal screen shows), `"sbs"` both eyes as half side-by-side (to record 3D), `"woven"` the raw lenticular image |
+| `present_wait_us` | 4000 | how long a 3D frame waits for its own weave before it shows the previous one. 0 = always the previous one (one refresh more latency, never waits) |
+| `reweave` | true | when nothing on the monitor changed, weave the last picture again for your new eye position instead of drawing both eyes again |
 | `helper` | "" | path to `hypxr-srweave` if it is not installed or next to the Hyprland binary |
 
 **See what it is doing.** `hyprctl monitors` shows an `sr:` line: helper state and PID, whether it
 is weaving, the lens state, and the per-eye size.
 
 **Known limitations.** See §13.5. In short:
-- 3D costs a second full composite per frame while stereo content is visible;
+- 3D costs a second full composite per frame while stereo content on the monitor is changing (a
+  still desktop costs only the weave);
 - the cursor is always software and direct scanout is off on that monitor;
 - screenshots and screen sharing of the monitor in 3D show the left eye in 2D (or, with
   `capture = "sbs"`, both eyes side by side).
 
-The wiki PR documenting `stereo = "sr"` and the `stereo_sr` section (including `capture`) is still to be written
-(AGENTS.md config rule). It goes with the existing `stereo:sbs` wiki PR.
+The wiki PR documenting `stereo = "sr"` and the `stereo_sr` section (now including `capture`,
+`present_wait_us` and `reweave`) is still to be written (AGENTS.md config rule). It goes with the
+existing `stereo:sbs` wiki PR.
