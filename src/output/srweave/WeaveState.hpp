@@ -90,6 +90,11 @@ namespace SrWeave {
     // frame interval (the mode's refresh period) after the last scanout started. `lastPresentNs` 0 =
     // unknown. CLOCK_MONOTONIC.
     int64_t vrrTargetPresentNs(int64_t nowNs, int64_t lastPresentNs, int64_t minFrameIntervalNs, int64_t latencyNs);
+    // The instant the weave predicts the eyes for: `scanoutNs` (when the woven frame's scanout starts,
+    // fixed refresh or VRR) moved by the user's stereo_sr:predict_offset_us. Never before `nowNs`: a
+    // horizon of zero is the least there is, and a target of 0 means "none" in the protocol. A zero
+    // offset returns `scanoutNs` as it is. CLOCK_MONOTONIC.
+    int64_t predictTargetNs(int64_t scanoutNs, int64_t offsetUs, int64_t nowNs);
     // The commit-to-scanout estimate, updated with one measured sample (an exponential average, 1/8
     // weight). Samples outside [0, maxNs] are dropped (a frame that was not presented, a clock jump).
     std::optional<int64_t> vrrUpdateLatencyNs(std::optional<int64_t> estimateNs, int64_t sampleNs, int64_t maxNs);

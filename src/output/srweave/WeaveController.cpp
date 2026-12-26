@@ -780,7 +780,7 @@ std::optional<CWeaveController::SFrameSlots> CWeaveController::acquireSlots() {
     };
 }
 
-uint64_t CWeaveController::targetPresentNs(bool sameFrame) const {
+int64_t CWeaveController::scanoutNs(bool sameFrame) const {
     const auto MON     = m_monitor.lock();
     const auto REFRESH = MON && MON->m_refreshRate > 0 ? MON->m_refreshRate : 60.0;
     const auto PERIOD  = sc<int64_t>(1e9 / REFRESH);
@@ -792,7 +792,7 @@ uint64_t CWeaveController::targetPresentNs(bool sameFrame) const {
     // the last scanout. One behind: the next frame shows it, at the latest one re-weave later.
     if (m_vrrPacing) {
         const auto AT = vrrTargetPresentNs(NOWNS, RECENT ? m_lastPresentNs : 0, PERIOD, m_vrrLatencyNs.value_or(0));
-        return sc<uint64_t>(sameFrame ? AT : AT + (vrrWeaveIntervalUs(vrrMinHz()) * 1000));
+        return sameFrame ? AT : AT + (vrrWeaveIntervalUs(vrrMinHz()) * 1000);
     }
 
     // the next vblank on the output's own clock when it presented recently, else one refresh out
@@ -801,7 +801,16 @@ uint64_t CWeaveController::targetPresentNs(bool sameFrame) const {
         next = m_lastPresentNs + (((NOWNS - m_lastPresentNs) / PERIOD) + 1) * PERIOD;
 
     // same frame: this commit is on the panel at the next vblank; one behind: the next frame's is
-    return sc<uint64_t>(sameFrame ? next : next + PERIOD);
+    return sameFrame ? next : next + PERIOD;
+}
+
+uint64_t CWeaveController::targetPresentNs(bool sameFrame) const {
+    // read per weave, so a live change moves the very next one. Only the prediction moves: pacing
+    // and the measured commit-to-scanout time never see the offset
+    static auto POFFSET = CConfigValue<Config::INTEGER>("stereo_sr:predict_offset_us");
+    const auto  SCANOUT = scanoutNs(sameFrame);
+    const auto  NOWNS   = sc<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    return sc<uint64_t>(predictTargetNs(SCANOUT, *POFFSET, NOWNS));
 }
 
 void CWeaveController::submit(const SFrameSlots& slots, CFileDescriptor&& acquire) {
@@ -928,6 +937,8 @@ void CWeaveController::onWeaveDone(SWeaveDone& done) {
         m_counters.lastRttUs = sc<uint64_t>(rtt);
     }
     m_lastAnswered = std::max(m_lastAnswered, done.frameId);
+    if (OK)
+        m_counters.horizonUs = done.horizonUs;
 
     for (auto& s : m_inputs) {
         if (s.state != SLOT_BUSY || s.frameId != done.frameId)
@@ -1091,6 +1102,8 @@ void CWeaveController::onPacingTimer() {
 }
 
 std::string CWeaveController::describe(bool json) const {
+    static auto POFFSET = CConfigValue<Config::INTEGER>("stereo_sr:predict_offset_us");
+
     const char* HELPER = phaseName(m_state.phase());
     const char* REMOTE = stateName(m_status.state);
     const char* LENS   = lensName(m_status.lens);
@@ -1105,15 +1118,16 @@ std::string CWeaveController::describe(bool json) const {
             "\n    \"srHelper\": \"{}\",\n    \"srHelperPid\": {},\n    \"srHelperState\": \"{}\",\n    \"srWeaving\": {},\n    \"srLensRequested\": {},\n    "
             "\"srLens\": \"{}\",\n    \"srTracking\": {},\n    \"srPane\": \"{}x{}\",\n    \"srPanel\": \"{}x{}\",\n    \"srLosses\": {},\n    \"srGates\": \"{}\",\n    "
             "\"srProtocol\": {},\n    \"srFramesWoven\": {},\n    \"srSameFrame\": {},\n    \"srReweaves\": {},\n    \"srLateStreak\": {},\n    "
-            "\"srRttUs\": {},\n    \"srHelperSched\": \"{}\",\n    \"srPacing\": \"{}\",\n    \"srVrrMinHz\": {:.2f},\n    \"srVrrLatencyUs\": {},",
+            "\"srRttUs\": {},\n    \"srHelperSched\": \"{}\",\n    \"srPacing\": \"{}\",\n    \"srVrrMinHz\": {:.2f},\n    \"srVrrLatencyUs\": {},\n    "
+            "\"srPredictOffsetUs\": {},\n    \"srHorizonUs\": {},",
             HELPER, m_pid, REMOTE, m_state.weaving() ? "true" : "false", m_state.lensOnRequested() ? "true" : "false", LENS, m_status.tracking, m_pane.width, m_pane.height,
             m_status.panelWidth, m_status.panelHeight, m_state.consecutiveLosses(), gatesName(m_gates), m_status.protocol, m_counters.woven, m_counters.sameFrame,
-            m_counters.reweaves, m_state.lateStreak(), m_counters.lastRttUs, SCHED, PACING, MINHZ, LATENCYUS);
-    return std::format("\n\tsr: helper {} (pid {}, {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, gates {}, losses {}{}\n\tsr frames: woven {} "
-                       "(same frame {}), re-weaves {}, last answer {} us{}, pacing {}",
-                       HELPER, m_pid, REMOTE, SCHED, m_state.weaving() ? "yes" : "no", m_state.lensOnRequested() ? "on" : "off", LENS, m_pane.width, m_pane.height,
-                       m_status.panelWidth, m_status.panelHeight, gatesName(m_gates), m_state.consecutiveLosses(), m_lastLoss.empty() ? "" : std::format(" (last: {})", m_lastLoss),
-                       m_counters.woven, m_counters.sameFrame, m_counters.reweaves, m_counters.lastRttUs,
-                       m_state.lateStreak() > 0 ? std::format(", {} late in a row", m_state.lateStreak()) : "",
-                       m_vrrPacing ? std::format("vrr (re-weave at {:.0f} Hz or more, commit to scanout {} us)", MINHZ, LATENCYUS) : std::string{PACING});
+            m_counters.reweaves, m_state.lateStreak(), m_counters.lastRttUs, SCHED, PACING, MINHZ, LATENCYUS, *POFFSET, m_counters.horizonUs);
+    return std::format(
+        "\n\tsr: helper {} (pid {}, {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, gates {}, losses {}{}\n\tsr frames: woven {} "
+        "(same frame {}), re-weaves {}, last answer {} us{}, pacing {}\n\tsr prediction: horizon {} us, offset {:+} us",
+        HELPER, m_pid, REMOTE, SCHED, m_state.weaving() ? "yes" : "no", m_state.lensOnRequested() ? "on" : "off", LENS, m_pane.width, m_pane.height, m_status.panelWidth,
+        m_status.panelHeight, gatesName(m_gates), m_state.consecutiveLosses(), m_lastLoss.empty() ? "" : std::format(" (last: {})", m_lastLoss), m_counters.woven,
+        m_counters.sameFrame, m_counters.reweaves, m_counters.lastRttUs, m_state.lateStreak() > 0 ? std::format(", {} late in a row", m_state.lateStreak()) : "",
+        m_vrrPacing ? std::format("vrr (re-weave at {:.0f} Hz or more, commit to scanout {} us)", MINHZ, LATENCYUS) : std::string{PACING}, m_counters.horizonUs, *POFFSET);
 }

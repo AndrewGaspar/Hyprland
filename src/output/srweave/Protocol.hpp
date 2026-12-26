@@ -229,7 +229,7 @@ namespace SrWeave::Proto {
         uint32_t        flags           = 0; // eWeaveFlags; HAS_ACQUIRE_FENCE is derived on encode
         int32_t         originX         = 0; // srWeaverSetPresentOrigin, panel-relative device pixels
         int32_t         originY         = 0;
-        uint64_t        targetPresentNs = 0; // CLOCK_MONOTONIC instant the frame is on the panel; 0 = none
+        uint64_t        targetPresentNs = 0; // CLOCK_MONOTONIC instant to predict the eyes for (scanout start + the user's offset); 0 = none
         CFileDescriptor acquireFence;
     };
 

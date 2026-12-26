@@ -129,6 +129,14 @@ namespace {
             return m_mgr.getErrors();
         }
 
+        // What `hyprctl eval '<code>'` runs, outside any parse. The error, or "".
+        std::string eval(const std::string& code) {
+            CConfigManagerXRLuaTestAccessor::setParsingConfig(m_mgr, false);
+            const auto ERR = m_mgr.eval(code);
+            CConfigManagerXRLuaTestAccessor::setParsingConfig(m_mgr, true);
+            return ERR.value_or("");
+        }
+
         // A config reload: a brand-new Lua state with freshly registered bindings.
         void reload() {
             CConfigManagerXRLuaTestAccessor::initializeOwnedLuaState(m_mgr, m_mainConfig);
@@ -243,6 +251,23 @@ TEST(ConfigLuaFeatures, stereoSrVrrIsAdvertised) {
         if hl.features and hl.features.stereo_sr_vrr then hl.config({ stereo_sr = { vrr_in_3d = false, vrr_min_hz = 48 } }) end
     )LUA");
     EXPECT_EQ(fx.errors(), "");
+}
+
+// The eye-prediction offset. Also pins the live-tuning command documented in
+// docs/openxr/13-stereo-sr.md §5.7, through the same CConfigManager::eval that `hyprctl eval` calls.
+TEST(ConfigLuaFeatures, stereoSrPredictIsAdvertised) {
+    CXRLuaFixture fx;
+
+    fx.run(R"LUA(
+        assert(hl.features.stereo_sr_predict == true, "hl.features.stereo_sr_predict is not true")
+        assert(hl.get_config("stereo_sr.predict_offset_us") == 0, "the default is not 0")
+        if hl.features and hl.features.stereo_sr_predict then hl.config({ stereo_sr = { predict_offset_us = -8000 } }) end
+        assert(hl.get_config("stereo_sr.predict_offset_us") == -8000, "a negative offset did not stick")
+    )LUA");
+    EXPECT_EQ(fx.errors(), "");
+
+    EXPECT_EQ(fx.eval("hl.config({ stereo_sr = { predict_offset_us = 8000 } })"), "");
+    EXPECT_EQ(fx.eval("assert(hl.get_config('stereo_sr.predict_offset_us') == 8000)"), "");
 }
 
 TEST(ConfigLuaFeatures, realtimeSchedulingIsAdvertised) {

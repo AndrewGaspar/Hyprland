@@ -576,6 +576,30 @@ TEST(SrWeaveVrr, TargetIsTheCommitPlusItsLatencyAfterTheMinimumInterval) {
     EXPECT_EQ(vrrTargetPresentNs(100 * MS, 50 * MS, P165, -5), 100 * MS);
 }
 
+TEST(SrWeavePredict, OffsetMovesTheTargetAndNeverUnderflows) {
+    constexpr int64_t MS  = 1'000'000;
+    constexpr int64_t NOW = 100 * MS;
+    // the default changes nothing, not even a target already past
+    EXPECT_EQ(predictTargetNs(116 * MS, 0, NOW), 116 * MS);
+    EXPECT_EQ(predictTargetNs(99 * MS, 0, NOW), 99 * MS);
+    // the offset is in microseconds and signed
+    EXPECT_EQ(predictTargetNs(116 * MS, 8000, NOW), 124 * MS);
+    EXPECT_EQ(predictTargetNs(116 * MS, -8000, NOW), 108 * MS);
+    EXPECT_EQ(predictTargetNs(116 * MS, 100'000, NOW), 216 * MS);
+    // further back than now is a zero horizon, not a target in the past, below zero, or 0 ("none")
+    EXPECT_EQ(predictTargetNs(116 * MS, -16'000, NOW), NOW);
+    EXPECT_EQ(predictTargetNs(116 * MS, -50'000, NOW), NOW);
+    EXPECT_EQ(predictTargetNs(20 * MS, -50'000, 10 * MS), 10 * MS);
+}
+
+TEST(SrWeavePredict, OffsetAppliesOnTopOfTheVrrTarget) {
+    constexpr int64_t MS      = 1'000'000;
+    constexpr int64_t P165    = 6'060'606;
+    const int64_t     SCANOUT = vrrTargetPresentNs(100 * MS, 99 * MS, P165, 2 * MS);
+    EXPECT_EQ(predictTargetNs(SCANOUT, 3000, 100 * MS), 99 * MS + P165 + 3 * MS);
+    EXPECT_EQ(predictTargetNs(SCANOUT, -20'000, 100 * MS), 100 * MS);
+}
+
 TEST(SrWeaveVrr, LatencyEstimateAveragesAndDropsOutliers) {
     constexpr int64_t MAX = 50'000'000;
     auto              e   = vrrUpdateLatencyNs(std::nullopt, 2'000'000, MAX);

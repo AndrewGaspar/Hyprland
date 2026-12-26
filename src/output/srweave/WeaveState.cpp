@@ -232,6 +232,12 @@ int64_t SrWeave::vrrTargetPresentNs(int64_t nowNs, int64_t lastPresentNs, int64_
     return std::max(READY, lastPresentNs + std::max<int64_t>(0, minFrameIntervalNs));
 }
 
+int64_t SrWeave::predictTargetNs(int64_t scanoutNs, int64_t offsetUs, int64_t nowNs) {
+    if (offsetUs == 0)
+        return scanoutNs;
+    return std::max(scanoutNs + (offsetUs * 1000), nowNs);
+}
+
 std::optional<int64_t> SrWeave::vrrUpdateLatencyNs(std::optional<int64_t> estimateNs, int64_t sampleNs, int64_t maxNs) {
     if (sampleNs < 0 || sampleNs > maxNs)
         return estimateNs;

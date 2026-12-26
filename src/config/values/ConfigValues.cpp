@@ -874,6 +874,10 @@ std::vector<SP<IValue>> Values::getConfigValues() {
                 "with VRR on in 3D, the lowest weave rate: with no new frame for 1/this seconds the panel is re-woven for the viewer's new eye position (capped at the mode's "
                 "refresh rate)",
                 60, {.min = 1, .max = 1000}),
+        MS<Int>("stereo_sr:predict_offset_us",
+                "microseconds added to the instant the weave predicts the viewer's eyes for, which is otherwise the start of the frame's scanout: raise it if the 3D image "
+                "shimmers while the head moves, lower it if the image overshoots",
+                0, {.min = -50000, .max = 100000}),
 
         /*
          * openxr:

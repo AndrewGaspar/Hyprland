@@ -154,7 +154,8 @@ namespace SrWeave {
         void                           reapSlots();
         bool                           haveReweaveSource() const;
         void                           waitForWeave(uint64_t frameId, int64_t budgetUs);
-        uint64_t                       targetPresentNs(bool sameFrame) const;
+        int64_t                        scanoutNs(bool sameFrame) const;       // when this frame's weave starts scanning out
+        uint64_t                       targetPresentNs(bool sameFrame) const; // ...plus stereo_sr:predict_offset_us: the weave's prediction target
         bool                           computeVrrPacing() const;
         double                         vrrMinHz() const;
         void                           onPacingTimer();
@@ -225,6 +226,7 @@ namespace SrWeave {
             uint64_t sameFrame = 0; // ...of them, the weave of the frame itself
             uint64_t reweaves  = 0; // frames that composited nothing: the last input re-woven (or, helper behind, the newest weave shown)
             uint64_t lastRttUs = 0; // WEAVE -> WEAVE_DONE of the latest answer
+            uint32_t horizonUs = 0; // how far ahead the weaver predicted the eyes in the latest finished weave (its own report)
         } m_counters;
     };
 }
