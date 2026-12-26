@@ -103,10 +103,15 @@ per-pane render scale). What it does change:
 - the ring memory: 3 inputs of 66 MB each versus 17 MB each.
 
 On a shared-memory iGPU at up to 165 Hz, the pack and the extra memory traffic are what the default
-can save. Quality: a two-view lenticular resolves about half the panel per eye in each axis, which
-is why Leia recommends 1920x1080 per view. The pre-filter that the downscale adds is close to what
-the optics do anyway. Fine text in stereo content is the case to judge on the panel. If it is soft,
-`stereo_sr:view_scale = 1` restores full-resolution views.
+can save. Quality: each eye gets about half of the panel's pixels in total, and the slanted lens
+spreads that loss over both axes. So 1920x1080 per view, a quarter of the panel's pixels, is below
+what an eye can receive, and the downscale costs some sharpness (an earlier version of this section
+said half the panel in each axis, and that the downscale costs nothing; both were wrong).
+`stereo_sr:view_scale = 1` restores full-resolution views, live (§5.9).
+
+**On the panel (2026-12-25, 3840x2160@60 over HDMI):** the user found `view_scale = 1` noticeably
+sharper than the recommended 0.5 for text beside 3D content. The default stays at the runtime's
+recommendation: the GPU cost of 1 has not been measured on a quiet machine.
 
 The real cost the coordinator flagged is two full 4K composites per frame. They are paid only on a
 frame that weaves, which means only while stereo content is visible: a 2D frame on a `stereo:sr`
@@ -128,9 +133,9 @@ input = 7680x2160.** Reasons:
    stereo crop, so nothing is lost for it either way.
 
 The SDK's `srDisplayGetRecommendedViewScale` is 0.5×0.5 (1920x1080 per view). That is advice for an
-application that *renders a 3D scene* and wants to save fill rate — a per-eye view on a two-view
-lenticular resolves roughly half the panel in each axis. It saves nothing here, where the views
-exist anyway. The cost of the full-size input is memory and helper bandwidth: 66 MB per input slot
+application that *renders a 3D scene* and wants to save fill rate: each eye gets about half of the
+panel's pixels in total, with the loss spread over both axes by the slanted lens. It saves nothing
+here, where the views exist anyway. The cost of the full-size input is memory and helper bandwidth: 66 MB per input slot
 (7680·2160·4), about 0.5 ms of read bandwidth per weave on the iGPU. §9 records the measured weave
 time for 7680x2160 vs 3840x2160 vs 3840x1080 inputs; `stereo_sr:view_scale` (§8) can halve it if a
 measurement ever says it matters.
@@ -684,6 +689,40 @@ what is requested, and the runtime's own. The line ends in `ok`, `unknown` (noth
 panel is pending:** nobody has tuned this by eye yet, and the calls into Leia's runtime have only been
 compiled, not run.
 
+### 5.9 Changing the view size live (`stereo_sr:view_scale`)
+
+Until 2026-12-26 the option was read only when the rings were built, so a change showed only after
+the helper restarted. Now it applies live, under the same helper process.
+
+Only the three **inputs** depend on it. The woven outputs are the panel's size and stay, so the last
+woven frame keeps showing during the switch.
+
+1. At the start of every frame, and when the config was refreshed (an idle 2D output renders no
+   frames), the controller compares the pane size the option implies with the one in use. The same
+   size, for example after a reload, builds nothing.
+2. A new size allocates and imports three new inputs next to the old ones. Weaving goes on from the
+   old ones meanwhile.
+3. The first frame after the last `IMPORT_RESULT` weaves from the new ones. They hold no picture yet,
+   so that frame composites both eyes, even over a still scene: it never re-weaves the old input.
+4. An old input is released (`RELEASE_BUFFER`) once the helper has answered the weave that reads it
+   and that weave's fence has signalled.
+
+At most one set is in flight. A run of changes builds the first size, drops it if another is wanted
+by the time it is imported, and then builds the last. Memory peaks at two sets of inputs.
+
+If the new inputs cannot be allocated or imported, the panel stays in 3D at the previous size, with a
+warning in the log (`the helper cannot use … per eye, staying at …`). That size is not tried again
+until another one was wanted, and a helper started in the meantime gets the size that worked.
+
+The decision is `SrWeave::CPaneSwitch` (gtested). There is no protocol change: `IMPORT_BUFFER` and
+`RELEASE_BUFFER` exist since revision 1 and every weave names its input, so an older helper works too.
+
+```sh
+hyprctl eval 'hl.config({ stereo_sr = { view_scale = 1 } })'   # full resolution per eye
+hyprctl eval 'hl.config({ stereo_sr = { view_scale = 0 } })'   # the runtime's recommendation
+hyprctl monitors | grep 'pane'                                 # "pane 3840x2160 of 3840x2160"
+```
+
 ## 6. Lens policy
 
 The lens is the only part of this feature the user physically notices switching, so it has a policy
@@ -780,7 +819,8 @@ Kill discipline: only the tracked child pid (verified through the pidfd), never 
 - **Import fails.** The rings are rebuilt once as LINEAR. Aquamarine allocates LINEAR only for a
   buffer marked both `multigpu` and `scanout` (it then leaves `GBM_BO_USE_SCANOUT` off). The first
   version set `multigpu` alone, so its retry allocated the same tiled buffers again; fixed with the
-  capture work (§13.6), whose test depends on the retry.
+  capture work (§13.6), whose test depends on the retry. Inputs that fail to import during a live
+  `view_scale` change are dropped instead, and the previous size stays (§5.9).
 - **Display gone while READY** (helper reports not READY). The output goes 2D; the helper and its
   rings stay.
 - **DPMS off.** A dark output renders no frames, so the debounce cannot run. The controller listens
@@ -802,16 +842,15 @@ New options, section `stereo_sr` (`MS<…>("stereo_sr:…")` in `ConfigValues.cp
 thread into atomics — no string reads on a hot path):
 
 *As built*: thirteen options. The delays, `capture` (§13.6), `present_wait_us` and `reweave`
-(§13.7), `vrr_in_3d` and `vrr_min_hz` (§5.6), `predict_offset_us` (§5.7) and `act_*` (§5.8) are read
-every frame and apply live. `view_scale` applies when the rings are next built
-(helper restart, or the monitor disabled and re-enabled), and `helper` at the next spawn.
+(§13.7), `vrr_in_3d` and `vrr_min_hz` (§5.6), `predict_offset_us` (§5.7), `act_*` (§5.8) and
+`view_scale` (§5.9) are read every frame and apply live; `helper` applies at the next spawn.
 
 | option | type | default | meaning |
 |---|---|---|---|
 | `helper` | string | `""` | helper binary. Empty = `${CMAKE_INSTALL_FULL_LIBEXECDIR}/hypxrland/hypxr-srweave` (compiled in), else `<dir of the running Hyprland>/tools/hypxr-srweave/hypxr-srweave` (a build tree) |
 | `lens_on_delay_ms` | int | 250 (0–10000) | hysteresis, §6 |
 | `lens_off_delay_ms` | int | 1500 (0–60000) | hysteresis, §6 |
-| `view_scale` | float | 0.0 (0–1) | per-eye view size as a fraction of the panel; 0 = the runtime's recommendation (§2.1) |
+| `view_scale` | float | 0.0 (0–1) | per-eye view size as a fraction of the panel; 0 = the runtime's recommendation (§2.1). Applies live (§5.9) |
 | `capture` | `2d` \| `sbs` \| `woven` | `2d` | what screenshots, screen sharing and mirrors of the panel get while it weaves (§13.6) |
 | `present_wait_us` | int | 4000 (0–16000) | how long a weaving frame waits for its own weave before it shows the previous one; 0 = always the previous one (C1, one refresh behind) (§13.7) |
 | `reweave` | bool | true | an undamaged weaving frame re-weaves the last composite instead of compositing both eyes again; false = the Phase C behaviour (§13.7) |
@@ -1264,7 +1303,38 @@ One frame on a `stereo:sr` monitor:
   shown in effect, and the last one back at the runtime's own values.
 - **Not testable here:** the calls into Leia's runtime (compiled only) and what they look like.
 
+### 13.3e Test results, live `view_scale` (2026-12-26)
+
+- **gtests, host:** 2016/2016 (5 new, `SrWeavePaneSwitch.*`).
+- **hyprtester, in the container** (`HYPXR_CTR_SUFFIX=-sract`, AMD): the new `stereoSrViewScaleLive`
+  passed all 10 runs. On a 1920x1080 fake panel the pane goes 960x540 → 1920x1080 → 960x540 on a
+  still scene, with the same helper PID, no loss and the lens on; also in 2D, over 41 changes in a
+  row, while an earlier import is in flight, and with a size the helper refuses. The main sequence
+  runs with a revision-2 helper as well. The fake helper exits on a weave that names a released
+  buffer and on a leaked set, so the unchanged PID covers both.
+- The other `stereo*` cases, one run: 20 of 21 pass. `stereoWindowRules` is flaky: a new kitty window
+  sometimes opens maximized. The base ca381a852 fails it in the same way in the same container.
+- **In a nested compositor at 3840x2160@60**, fake helper, 12 switches between 0.5 and 1 per helper:
+  the longest gap between two woven frames was 18–29 ms (17–18 ms without a switch; 48 ms for the
+  very first switch), and the new size was in use 9–28 ms after the command (68 ms for the first).
+  The compositor's dma-buf count was the same after every switch. A fake helper built from 6f1119492
+  (revision 2) did the same with no change to it.
+- **Not testable here:** the real helper's Vulkan import of the new inputs, whether Leia's weaver
+  takes the size change without a visible glitch, and the GPU cost of `view_scale = 1`.
+
 ### 13.4 Live test plan (user present, on the panel)
+
+**Passed on the panel, 2026-12-25**, build 6f1119492 at 3840x2160@60 over HDMI:
+- 3D full screen and in a tiled window, and two 3D windows;
+- the cursor and a menu over 3D: each appears once;
+- `grim` capture;
+- lock and unlock;
+- moving a 3D window between outputs;
+- USB unplug and replug, with the same helper PID;
+- five helper kills in a row: the first recovery took 0.6 s, then the backoff of 1, 2, 4 and 8 s.
+
+**Not tested yet:** DPMS off/on, a screen share across 2D/3D switches, a game under load, VRR, and the
+live `view_scale` change (§5.9), which came after that build.
 
 Deploy:
 1. Integrate the `stereo-sr` commits onto `hypxrland-0.57.2` (the fishfood track), then in the
@@ -1293,8 +1363,8 @@ Check:
    3D and fuse. `hyprctl monitors` then shows `weaving yes, lens requested on (panel reports on)`,
    and the log shows `lens ON (a woven frame on screen)`. Things to judge: depth is correct (not
    swapped), 2D UI on the same screen is readable, the cursor is usable, and motion is smooth.
-   `stereo_sr:view_scale = 1` is the A/B for text sharpness. It applies at the next helper start:
-toggle the rule to `stereo = "off"` and back.
+   `stereo_sr:view_scale = 1` versus `0` is the A/B for text sharpness. It applies live (§5.9): the
+   picture should change sharpness with no flash, no lens toggle and the same PID in `hyprctl monitors`.
 7. Close or move the content off DP-4: after about 1.5 s you should see 2D and the lens off, with
    `lens OFF (a 2D frame on screen)` in the log, then `self-gates cursor+scanout -> none` when VRR
    is on for DP-4 (VRR in 3D, §5.6). With VRR off for DP-4, or `stereo_sr:vrr_in_3d = false`, it is
@@ -1440,6 +1510,8 @@ Captures while 3D is on (§13.6; keep the stereo content on DP-4 and the lens on
   rotated output drops to `stereo off`.
 - **Depth tiers never render on an SR monitor.** The lens is for stereo content, and a depth
   desktop would hold it on.
+- **`view_scale` cannot fix everything:** each eye still gets only about half of the panel's pixels
+  (§2.1), so text in 3D stays softer than in 2D at any scale.
 - **One SR panel:** no connector check, and two `stereo:sr` rules are untested.
 - **Notifications:** one toast per run of helper failures, at most every 5 minutes, with no option to
   turn it off. No `contrast`/`phase_adjust` options yet.
@@ -1712,7 +1784,7 @@ hl.window_rule({ match = { class = "^(mpv)$" }, stereo = "sbs" })
 |---|---|---|
 | `lens_on_delay_ms` | 250 | how long stereo content must be visible before the panel switches to 3D |
 | `lens_off_delay_ms` | 1500 | how long it must be gone before the panel switches back |
-| `view_scale` | 0 | per-eye resolution as a fraction of the panel; 0 = Leia's recommendation (1920x1080 per eye). Try 1 if stereo text looks soft |
+| `view_scale` | 0 | per-eye resolution as a fraction of the panel; 0 = Leia's recommendation (1920x1080 per eye). Try 1 if text looks soft in 3D: it was noticeably sharper on the Odyssey, at a GPU cost not measured yet. Applies live |
 | `capture` | `"2d"` | what screenshots and screen sharing of the monitor show while it is in 3D: `"2d"` the left eye (what a normal screen shows), `"sbs"` both eyes as half side-by-side (to record 3D), `"woven"` the raw lenticular image |
 | `present_wait_us` | 4000 | how long a 3D frame waits for its own weave before it shows the previous one. 0 = always the previous one (one refresh more latency, never waits) |
 | `reweave` | true | when nothing on the monitor changed, weave the last picture again for your new eye position instead of drawing both eyes again |
