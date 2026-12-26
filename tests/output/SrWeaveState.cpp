@@ -615,3 +615,80 @@ TEST(SrWeaveVrr, LatencyEstimateAveragesAndDropsOutliers) {
     }
     EXPECT_NEAR(static_cast<double>(*e), 3'000'000.0, 10'000.0);
 }
+
+static constexpr SPaneSize PANE_HALF = {1920, 1080};
+static constexpr SPaneSize PANE_FULL = {3840, 2160};
+static constexpr SPaneSize PANE_MID  = {2880, 1620};
+
+TEST(SrWeavePaneSwitch, AnUnchangedSizeBuildsNothing) {
+    CPaneSwitch sw;
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(sw.next(PANE_HALF, PANE_HALF), PANE_SWITCH_NONE);
+    }
+    EXPECT_EQ(sw.next({}, PANE_HALF), PANE_SWITCH_NONE) << "no panel size known";
+}
+
+TEST(SrWeavePaneSwitch, AdoptsOnlyOnceImported) {
+    CPaneSwitch sw;
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_START);
+    sw.started(PANE_FULL);
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_NONE);
+    sw.finished(true);
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_ADOPT);
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_FULL), PANE_SWITCH_NONE);
+    // and back
+    EXPECT_EQ(sw.next(PANE_HALF, PANE_FULL), PANE_SWITCH_START);
+}
+
+TEST(SrWeavePaneSwitch, ARunOfChangesBuildsTheFirstAndTheLast) {
+    CPaneSwitch sw;
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_START);
+    sw.started(PANE_FULL);
+    for (int w = 1000; w < 1100; w += 2) {
+        EXPECT_EQ(sw.next({w, 600}, PANE_HALF), PANE_SWITCH_NONE) << "one set in flight at most";
+    }
+    sw.finished(true);
+    EXPECT_EQ(sw.next(PANE_MID, PANE_HALF), PANE_SWITCH_DISCARD);
+    EXPECT_EQ(sw.next(PANE_MID, PANE_HALF), PANE_SWITCH_START);
+    sw.started(PANE_MID);
+
+    // back to the size in use while the other is in flight: dropped, and nothing new is built
+    EXPECT_EQ(sw.next(PANE_HALF, PANE_HALF), PANE_SWITCH_NONE);
+    sw.finished(true);
+    EXPECT_EQ(sw.next(PANE_HALF, PANE_HALF), PANE_SWITCH_DISCARD);
+    EXPECT_EQ(sw.next(PANE_HALF, PANE_HALF), PANE_SWITCH_NONE);
+}
+
+TEST(SrWeavePaneSwitch, AFailedSizeIsNotRetriedUntilAnotherWasWanted) {
+    CPaneSwitch sw;
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_START);
+    sw.started(PANE_FULL);
+    sw.finished(false);
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_DISCARD);
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_NONE);
+    }
+    // a helper started now is not given the size that failed, if one worked
+    EXPECT_EQ(sw.initialPane(PANE_FULL, PANE_HALF), PANE_HALF);
+    EXPECT_EQ(sw.initialPane(PANE_FULL, {}), PANE_FULL);
+    EXPECT_EQ(sw.initialPane(PANE_MID, PANE_HALF), PANE_MID);
+
+    EXPECT_EQ(sw.next(PANE_HALF, PANE_HALF), PANE_SWITCH_NONE);
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_START);
+
+    // a failure of a size nobody wants any more blames nothing
+    sw.started(PANE_FULL);
+    sw.finished(false);
+    EXPECT_EQ(sw.next(PANE_MID, PANE_HALF), PANE_SWITCH_DISCARD);
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_START);
+}
+
+TEST(SrWeavePaneSwitch, ALostHelperTakesTheSetInFlightWithIt) {
+    CPaneSwitch sw;
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_START);
+    sw.started(PANE_FULL);
+    sw.cancel();
+    sw.finished(true); // a late answer means nothing
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_FULL), PANE_SWITCH_NONE);
+    EXPECT_EQ(sw.next(PANE_FULL, PANE_HALF), PANE_SWITCH_START);
+}

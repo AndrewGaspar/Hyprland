@@ -9,6 +9,7 @@
 #include "Protocol.hpp"
 #include "WeaveState.hpp"
 
+#include "../../helpers/math/Math.hpp"
 #include "../../helpers/memory/Memory.hpp"
 #include "../../desktop/DesktopTypes.hpp"
 #include "../../helpers/signal/Signal.hpp"
@@ -152,6 +153,14 @@ namespace SrWeave {
 
         // rings
         bool                           buildRings();
+        SPaneSize                      wantedPane() const;                                                    // what stereo_sr:view_scale and the panel imply now
+        SP<Aquamarine::CSwapchain>     makeChain(size_t length, const Vector2D& size, uint32_t format) const; // null on failure
+        bool                           importSlot(SSlot& slot, const SP<Aquamarine::CSwapchain>& chain, uint16_t role);
+        // a live view_scale change (§5.9): new inputs next to the ones in use, adopted once imported.
+        // Never between acquireSlots and submit
+        void                           stepPaneSwitch();
+        void                           retireSlots(std::array<SSlot, 3>& slots);
+        void                           reapRetired();
         void                           releaseRings(bool tellHelper);
         bool                           canWeave() const;
         void                           reapSlots();
@@ -187,6 +196,7 @@ namespace SrWeave {
         SGateSet                       m_gates;
         CHyprSignalListener            m_dpmsListener;
         CHyprSignalListener            m_presentedListener;
+        CHyprSignalListener            m_configListener;
         int64_t                        m_lastPresentNs = 0;    // CLOCK_MONOTONIC, the output's last vblank
         // VRR in 3D (§5.6): decided per frame in beginFrame; the re-weave timer; when the last
         // frame went out (steady µs); the send time of a same-frame weave whose presentation is
@@ -215,6 +225,12 @@ namespace SrWeave {
         std::array<SSlot, 3>           m_outputs;
         uint32_t                       m_nextBufferId = 1;
         SPaneSize                      m_pane;
+        SPaneSize                       m_builtFor; // the wanted size when the rings were last built from nothing
+        CPaneSwitch                     m_paneSwitch;
+        std::array<SSlot, 3>            m_nextInputs; // the set m_paneSwitch has in flight, of m_nextPane
+        SPaneSize                       m_nextPane;
+        SP<Aquamarine::CSwapchain>      m_nextInputChain;
+        std::vector<SSlot>              m_retired; // replaced inputs a weave may still read: released once it is done
         bool                           m_ringsReady   = false;
         bool                           m_ringsFailed  = false;
         bool                           m_forceLinear  = false;

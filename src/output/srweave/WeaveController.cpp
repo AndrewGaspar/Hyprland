@@ -7,6 +7,7 @@
 #include "../../config/ConfigValue.hpp"
 #include "../../config/shared/monitor/MonitorRuleManager.hpp"
 #include "../../debug/log/Logger.hpp"
+#include "../../event/EventBus.hpp"
 #include "../../helpers/realtime/Realtime.hpp"
 #include "../../helpers/time/Time.hpp"
 #include "../../managers/eventLoop/EventLoopManager.hpp"
@@ -215,6 +216,9 @@ CWeaveController::CWeaveController(PHLMONITOR monitor) : m_monitor(monitor) {
             m_vrrLatencyNs = vrrUpdateLatencyNs(m_vrrLatencyNs, m_lastPresentNs - m_vrrSubmitNs, 50'000'000);
         m_vrrSubmitNs = 0;
     });
+
+    // an idle 2D output renders no frame to notice a new stereo_sr:view_scale in
+    m_configListener = Event::bus()->m_events.config.props_refreshed.listen([this](const bool) { stepPaneSwitch(); });
 
     LOG(Log::DEBUG, "{}: stereo:sr enabled, starting the weave helper", tag());
     spawn();
@@ -529,81 +533,82 @@ void CWeaveController::syncAct() {
 
 // --- rings ---------------------------------------------------------------------------------
 
+SPaneSize CWeaveController::wantedPane() const {
+    static auto PVIEWSCALE = CConfigValue<Config::FLOAT>("stereo_sr:view_scale");
+    return paneSizeFor(m_status.panelWidth, m_status.panelHeight, m_status.recTexWidth, m_status.recTexHeight, *PVIEWSCALE);
+}
+
+SP<Aquamarine::CSwapchain> CWeaveController::makeChain(size_t length, const Vector2D& size, uint32_t format) const {
+    const auto MON = m_monitor.lock();
+    if (!MON || !MON->m_output)
+        return nullptr;
+    const auto BACKEND = MON->m_output->getBackend();
+    const auto PRIMARY = BACKEND->getPrimary();
+    auto       chain   = Aquamarine::CSwapchain::create(BACKEND->preferredAllocator(), PRIMARY ? PRIMARY.lock() : BACKEND);
+
+    // The LINEAR retry: aquamarine's GBM allocator honours `multigpu` (allocate LINEAR) only for a
+    // buffer that also asks for `scanout`, and then leaves GBM_BO_USE_SCANOUT off. Without
+    // `scanout` the retry would allocate the same tiled modifiers the helper just refused.
+    const bool OK = chain->reconfigure(Aquamarine::SSwapchainOptions{
+        .length   = length,
+        .size     = size,
+        .format   = format,
+        .scanout  = m_forceLinear,
+        .multigpu = m_forceLinear,
+    });
+    return OK ? chain : nullptr;
+}
+
+bool CWeaveController::importSlot(SSlot& slot, const SP<Aquamarine::CSwapchain>& chain, uint16_t role) {
+    slot        = {};
+    slot.buffer = chain->next(nullptr);
+    if (!slot.buffer)
+        return false;
+    const auto    ATTRS = slot.buffer->dmabuf();
+    SImportBuffer req{
+        .bufferId = m_nextBufferId++,
+        .role     = role,
+        .width    = sc<uint32_t>(ATTRS.size.x),
+        .height   = sc<uint32_t>(ATTRS.size.y),
+        .fourcc   = ATTRS.format,
+        .modifier = ATTRS.modifier,
+    };
+    for (int i = 0; i < ATTRS.planes; ++i) {
+        req.planes.push_back({.offset = ATTRS.offsets[i], .stride = ATTRS.strides[i]});
+        req.fds.push_back(dupFd(ATTRS.fds[i]));
+    }
+    slot.id    = req.bufferId;
+    slot.state = SLOT_IMPORTING;
+    return send(req);
+}
+
 bool CWeaveController::buildRings() {
     const auto MON = m_monitor.lock();
     if (!MON || !MON->m_output)
         return false;
 
-    static auto PVIEWSCALE = CConfigValue<Config::FLOAT>("stereo_sr:view_scale");
-    m_pane                 = paneSizeFor(m_status.panelWidth, m_status.panelHeight, m_status.recTexWidth, m_status.recTexHeight, *PVIEWSCALE);
+    m_builtFor = wantedPane();
+    m_pane     = m_paneSwitch.initialPane(m_builtFor, m_pane);
     if (m_pane.width <= 0) {
         LOG(Log::ERR, "{}: the helper reported no panel size", tag());
         m_ringsFailed = true;
         return false;
     }
+    static auto PVIEWSCALE = CConfigValue<Config::FLOAT>("stereo_sr:view_scale");
     LOG(Log::DEBUG, "{}: weave input {}x{} ({}x{} per eye{}), woven output {}x{}{}", tag(), m_pane.width * 2, m_pane.height, m_pane.width, m_pane.height,
         *PVIEWSCALE > 0 ? ", stereo_sr:view_scale" : ", the runtime's recommendation", m_status.panelWidth, m_status.panelHeight, m_forceLinear ? ", LINEAR" : "");
 
-    const auto BACKEND   = MON->m_output->getBackend();
-    const auto ALLOCATOR = BACKEND->preferredAllocator();
-    const auto PRIMARY   = BACKEND->getPrimary();
-    m_inputChain         = Aquamarine::CSwapchain::create(ALLOCATOR, PRIMARY ? PRIMARY.lock() : BACKEND);
-    m_outputChain        = Aquamarine::CSwapchain::create(ALLOCATOR, PRIMARY ? PRIMARY.lock() : BACKEND);
-
-    // The LINEAR retry: aquamarine's GBM allocator honours `multigpu` (allocate LINEAR) only for a
-    // buffer that also asks for `scanout`, and then leaves GBM_BO_USE_SCANOUT off. Without
-    // `scanout` the retry would allocate the same tiled modifiers the helper just refused.
-    const bool INOK  = m_inputChain->reconfigure(Aquamarine::SSwapchainOptions{
-        .length   = m_inputs.size(),
-        .size     = {m_pane.width * 2.0, sc<double>(m_pane.height)},
-        .format   = INPUT_FORMAT,
-        .scanout  = m_forceLinear,
-        .multigpu = m_forceLinear,
-    });
-    const bool OUTOK = m_outputChain->reconfigure(Aquamarine::SSwapchainOptions{
-        .length   = m_outputs.size(),
-        .size     = {sc<double>(m_status.panelWidth), sc<double>(m_status.panelHeight)},
-        .format   = OUTPUT_FORMAT,
-        .scanout  = m_forceLinear,
-        .multigpu = m_forceLinear,
-    });
-    if (!INOK || !OUTOK) {
+    m_inputChain  = makeChain(m_inputs.size(), {m_pane.width * 2.0, sc<double>(m_pane.height)}, INPUT_FORMAT);
+    m_outputChain = makeChain(m_outputs.size(), {sc<double>(m_status.panelWidth), sc<double>(m_status.panelHeight)}, OUTPUT_FORMAT);
+    if (!m_inputChain || !m_outputChain) {
         LOG(Log::ERR, "{}: cannot allocate the weave rings", tag());
         m_ringsFailed = true;
         return false;
     }
 
-    const auto IMPORT = [&](SSlot& slot, const SP<Aquamarine::CSwapchain>& chain, uint16_t role) {
-        slot        = {};
-        slot.buffer = chain->next(nullptr);
-        if (!slot.buffer)
-            return false;
-        const auto    ATTRS = slot.buffer->dmabuf();
-        SImportBuffer req{
-            .bufferId = m_nextBufferId++,
-            .role     = role,
-            .width    = sc<uint32_t>(ATTRS.size.x),
-            .height   = sc<uint32_t>(ATTRS.size.y),
-            .fourcc   = ATTRS.format,
-            .modifier = ATTRS.modifier,
-        };
-        for (int i = 0; i < ATTRS.planes; ++i) {
-            req.planes.push_back({.offset = ATTRS.offsets[i], .stride = ATTRS.strides[i]});
-            req.fds.push_back(dupFd(ATTRS.fds[i]));
-        }
-        slot.id    = req.bufferId;
-        slot.state = SLOT_IMPORTING;
-        return send(req);
-    };
-
-    bool ok = true;
-    for (auto& s : m_inputs) {
-        ok = ok && IMPORT(s, m_inputChain, ROLE_INPUT);
-    }
-    for (auto& s : m_outputs) {
-        ok = ok && IMPORT(s, m_outputChain, ROLE_OUTPUT);
-    }
-    if (!ok) {
+    const bool OK = std::ranges::all_of(m_inputs, [this](SSlot& slot) { return importSlot(slot, m_inputChain, ROLE_INPUT); }) &&
+        std::ranges::all_of(m_outputs, [this](SSlot& slot) { return importSlot(slot, m_outputChain, ROLE_OUTPUT); });
+    if (!OK) {
         LOG(Log::ERR, "{}: cannot hand the weave rings to the helper", tag());
         m_ringsFailed = true;
         return false;
@@ -613,8 +618,83 @@ bool CWeaveController::buildRings() {
     return true;
 }
 
+void CWeaveController::stepPaneSwitch() {
+    reapRetired();
+    if (m_status.state != STATE_READY || !m_socket.isValid())
+        return;
+    const auto WANTED = wantedPane();
+
+    // no rings to keep showing: a size that could not be imported at the start gives way to a new one
+    if (m_ringsFailed && WANTED != m_builtFor) {
+        releaseRings(true);
+        buildRings();
+        return;
+    }
+    if (!m_ringsReady)
+        return;
+
+    auto step = m_paneSwitch.next(WANTED, m_pane);
+    if (step == PANE_SWITCH_DISCARD) {
+        retireSlots(m_nextInputs);
+        m_nextInputChain.reset();
+        reapRetired();
+        step = m_paneSwitch.next(WANTED, m_pane);
+        if (step == PANE_SWITCH_NONE && WANTED != m_pane)
+            LOG(Log::WARN, "{}: the helper cannot use {}x{} per eye, staying at {}x{}", tag(), WANTED.width, WANTED.height, m_pane.width, m_pane.height);
+    }
+
+    if (step == PANE_SWITCH_ADOPT) {
+        LOG(Log::DEBUG, "{}: weaving from {}x{} per eye now (was {}x{})", tag(), m_nextPane.width, m_nextPane.height, m_pane.width, m_pane.height);
+        retireSlots(m_inputs);
+        std::swap(m_inputs, m_nextInputs);
+        m_inputChain = std::move(m_nextInputChain);
+        m_nextInputChain.reset();
+        m_pane = m_nextPane;
+        // the new inputs hold no picture: the next weaving frame composites. The outputs are the
+        // panel's size and stay, so until its weave is in the last woven frame keeps showing
+        m_lastInput.reset();
+        reapRetired();
+        if (const auto MON = m_monitor.lock())
+            g_pHyprRenderer->damageMonitor(MON);
+        return;
+    }
+    if (step != PANE_SWITCH_START)
+        return;
+
+    LOG(Log::DEBUG, "{}: building weave inputs of {}x{} per eye (now {}x{})", tag(), WANTED.width, WANTED.height, m_pane.width, m_pane.height);
+    m_nextPane       = WANTED;
+    m_nextInputChain = makeChain(m_nextInputs.size(), {WANTED.width * 2.0, sc<double>(WANTED.height)}, INPUT_FORMAT);
+    m_paneSwitch.started(WANTED);
+    if (m_nextInputChain && std::ranges::all_of(m_nextInputs, [this](SSlot& slot) { return importSlot(slot, m_nextInputChain, ROLE_INPUT); }))
+        return;
+    LOG(Log::ERR, "{}: cannot build weave inputs of {}x{} per eye", tag(), WANTED.width, WANTED.height);
+    m_paneSwitch.finished(false);
+    stepPaneSwitch(); // drops them; the size is not tried again until another was wanted
+}
+
+void CWeaveController::retireSlots(std::array<SSlot, 3>& slots) {
+    for (auto& s : slots) {
+        if (s.id)
+            m_retired.emplace_back(std::move(s));
+        s = {};
+    }
+}
+
+void CWeaveController::reapRetired() {
+    // BUSY: the helper has not answered the weave that reads it; DONE: the GPU may still be reading.
+    // RELEASE_BUFFER follows every message that names the buffer, so its import is answered by then
+    std::erase_if(m_retired, [this](SSlot& s) { return s.state != SLOT_BUSY && (s.state != SLOT_DONE || fenceSignalled(s.fence)) && send(SReleaseBuffer{.bufferId = s.id}); });
+}
+
 void CWeaveController::releaseRings(bool tellHelper) {
-    for (auto* ring : {&m_inputs, &m_outputs}) {
+    for (const auto& s : m_retired) {
+        if (tellHelper)
+            send(SReleaseBuffer{.bufferId = s.id});
+    }
+    m_retired.clear();
+    m_paneSwitch.cancel();
+    m_nextInputChain.reset();
+    for (auto* ring : {&m_inputs, &m_outputs, &m_nextInputs}) {
         for (auto& s : *ring) {
             if (tellHelper && s.state != SLOT_EMPTY && s.id)
                 send(SReleaseBuffer{.bufferId = s.id});
@@ -628,6 +708,20 @@ void CWeaveController::releaseRings(bool tellHelper) {
 }
 
 void CWeaveController::onImportResult(const SImportResult& res) {
+    // a size change in flight: the rings in use are untouched whatever the answer
+    if (const auto S = std::ranges::find(m_nextInputs, res.bufferId, &SSlot::id); S != m_nextInputs.end() && S->state == SLOT_IMPORTING) {
+        S->state = res.status == STATUS_OK ? SLOT_FREE : SLOT_EMPTY;
+        if (res.status != STATUS_OK)
+            LOG(Log::WARN, "{}: the helper could not import buffer {}: {}", tag(), res.bufferId, res.message);
+        if (std::ranges::contains(m_nextInputs, SLOT_IMPORTING, &SSlot::state))
+            return;
+        m_paneSwitch.finished(!std::ranges::contains(m_nextInputs, SLOT_EMPTY, &SSlot::state));
+        // taken up at the start of a frame: this can run in the middle of one (waitForWeave)
+        if (const auto MON = m_monitor.lock())
+            g_pHyprRenderer->damageMonitor(MON);
+        return;
+    }
+
     bool known = false, pending = false, failed = false;
     for (auto* ring : {&m_inputs, &m_outputs}) {
         for (auto& s : *ring) {
@@ -715,6 +809,8 @@ bool CWeaveController::beginFrame(bool want3D) {
     static auto PWAIT   = CConfigValue<Config::INTEGER>("stereo_sr:present_wait_us");
     m_presentWaitBudget = std::max<int64_t>(0, *PWAIT);
     m_frameWeave        = 0;
+
+    stepPaneSwitch();
 
     const bool WEAVES = m_state.beginFrame(NOW, want3D, canWeave());
     m_vrrPacing       = computeVrrPacing();
@@ -976,12 +1072,14 @@ void CWeaveController::onWeaveDone(SWeaveDone& done) {
     if (OK)
         m_counters.horizonUs = done.horizonUs;
 
-    for (auto& s : m_inputs) {
+    const auto INPUTDONE = [&](SSlot& s) {
         if (s.state != SLOT_BUSY || s.frameId != done.frameId)
-            continue;
+            return;
         s.state = SLOT_DONE;
         s.fence = mergeFences(std::move(s.fence), done.releaseFence.isValid() ? dupFd(done.releaseFence.get()) : CFileDescriptor{});
-    }
+    };
+    std::ranges::for_each(m_inputs, INPUTDONE);
+    std::ranges::for_each(m_retired, INPUTDONE);
     for (auto& s : m_outputs) {
         if (s.state != SLOT_BUSY || s.frameId != done.frameId)
             continue;

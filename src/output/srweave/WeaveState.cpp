@@ -357,6 +357,44 @@ SPaneSize SrWeave::paneSizeFor(int panelW, int panelH, int recTexW, int recTexH,
     return {.width = EVEN(w, panelW), .height = EVEN(h, panelH)};
 }
 
+ePaneSwitchStep CPaneSwitch::next(const SPaneSize& wanted, const SPaneSize& current) {
+    if (m_refused && wanted != *m_refused)
+        m_refused.reset();
+
+    switch (m_state) {
+        case IMPORTING: return PANE_SWITCH_NONE;
+        case FAILED:
+            m_state = IDLE;
+            if (wanted == m_pane)
+                m_refused = m_pane;
+            return PANE_SWITCH_DISCARD;
+        case IMPORTED: m_state = IDLE; return wanted == m_pane ? PANE_SWITCH_ADOPT : PANE_SWITCH_DISCARD;
+        default: break;
+    }
+
+    if (wanted.width <= 0 || wanted == current || wanted == m_refused)
+        return PANE_SWITCH_NONE;
+    return PANE_SWITCH_START;
+}
+
+void CPaneSwitch::started(const SPaneSize& pane) {
+    m_pane  = pane;
+    m_state = IMPORTING;
+}
+
+void CPaneSwitch::finished(bool ok) {
+    if (m_state == IMPORTING)
+        m_state = ok ? IMPORTED : FAILED;
+}
+
+void CPaneSwitch::cancel() {
+    m_state = IDLE;
+}
+
+SPaneSize CPaneSwitch::initialPane(const SPaneSize& wanted, const SPaneSize& last) const {
+    return wanted == m_refused && last.width > 0 ? last : wanted;
+}
+
 SrWeave::eCaptureMode SrWeave::captureModeFor(int64_t configured, bool presentsWoven) {
     switch (configured) {
         case CAPTURE_SBS: return CAPTURE_SBS;

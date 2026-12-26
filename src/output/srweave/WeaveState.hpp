@@ -226,6 +226,42 @@ namespace SrWeave {
     };
     SPaneSize paneSizeFor(int panelW, int panelH, int recTexW, int recTexH, float viewScale);
 
+    enum ePaneSwitchStep : uint8_t {
+        PANE_SWITCH_NONE = 0, // the size in use is the wanted one, or an import is still in flight
+        PANE_SWITCH_START,    // build inputs of the wanted size next to the ones in use, call started()
+        PANE_SWITCH_ADOPT,    // the new inputs are imported and still wanted: weave from them now
+        PANE_SWITCH_DISCARD,  // the new inputs failed, or another size is wanted by now: drop them, ask again
+    };
+
+    // Changing the weave-input size under a running helper (docs/openxr/13-stereo-sr.md §5.9): the old
+    // inputs stay in use until the new ones are imported. At most one set is in flight, so a run of
+    // changes builds the first and the last size, not every one in between.
+    class CPaneSwitch {
+      public:
+        // `wanted`: the size the configuration implies now; `current`: the size being woven
+        ePaneSwitchStep next(const SPaneSize& wanted, const SPaneSize& current);
+        void            started(const SPaneSize& pane);
+        // every buffer of the set in flight was answered (or could not be built: ok = false)
+        void finished(bool ok);
+        // the helper is gone, and the set in flight with it
+        void cancel();
+        // the size to build from nothing (a new helper): `wanted`, unless that is the size that failed
+        // and there is a `last` one that worked
+        SPaneSize initialPane(const SPaneSize& wanted, const SPaneSize& last) const;
+
+      private:
+        enum eInFlight : uint8_t {
+            IDLE = 0,
+            IMPORTING,
+            IMPORTED,
+            FAILED,
+        };
+
+        eInFlight                m_state = IDLE;
+        SPaneSize                m_pane;    // the size in flight
+        std::optional<SPaneSize> m_refused; // it failed: not tried again until another size was wanted
+    };
+
     // What output captures (screencopy, image-copy-capture, XDPH screen sharing) and mirrors of a
     // weaving monitor get: `stereo_sr:capture` (docs/openxr/13-stereo-sr.md §13.6). Every value
     // keeps the monitor's own size, format and transform, which is what the capture protocols
