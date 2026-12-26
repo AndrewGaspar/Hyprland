@@ -2775,6 +2775,12 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
 
     const bool                                        ZOOM_DAMAGE_ENTIRE = pMonitor->m_zoomController.shouldDamageEntire(renderOptions.mouseZoomFactor);
 
+    // stereo:sr: whether anything on the output changed since the last frame, read before
+    // beginRender() takes the pending damage. A weaving output that has none re-weaves its last
+    // composite instead of compositing both eyes again (docs/openxr/13-stereo-sr.md §5.3).
+    const bool SRSCENECHANGED = pMonitor->m_damage.hasChanged() || pMonitor->m_forceFullFrames > 0 || damageBlinkCleanup > 0 || ZOOM_DAMAGE_ENTIRE ||
+        *PDAMAGETRACKINGMODE == DAMAGE_TRACKING_NONE || *PDAMAGETRACKINGMODE == DAMAGE_TRACKING_MONITOR || pMonitor->needsACopyFB();
+
     CRegion                                           damage, finalDamage;
     std::optional<Monitor::CDamageRing::CTransaction> damageTransaction;
     if (!beginRender(pMonitor, damage, RENDER_MODE_NORMAL, {}, nullptr, false, renderOptions, &damageTransaction)) {
@@ -2786,6 +2792,29 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
         if (!finishing)
             abortRender();
     });
+
+    // stereo:sr decides here, ahead of the damage it shapes. The second composite is only worth
+    // drawing on a frame that will be woven, and the controller owns the lens hysteresis that
+    // decides that; a frame that is not woven is exactly a stereo:off frame.
+    const bool STEREOCONTENT = stereoContentActive(pMonitor);
+    auto       srFrame       = SrWeave::WEAVE_FRAME_NONE;
+    if UNLIKELY (pMonitor->m_srWeave) {
+        const bool WANT3D = STEREOCONTENT && pMonitor->m_dpmsStatus && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
+        srFrame           = pMonitor->m_srWeave->beginFrame(WANT3D, SRSCENECHANGED);
+
+        // a weaving frame packs WHOLE panes, so whatever it composites, it composites in full
+        // (the work buffer holds nothing from the frame before); a re-weave composites nothing.
+        // Every swapchain buffer holds a woven image the damage ring knows nothing about once
+        // weaving stops, so 2D repaints in full until each has been redrawn.
+        if (srFrame == SrWeave::WEAVE_FRAME_REWEAVE)
+            damage.clear();
+        else if (srFrame == SrWeave::WEAVE_FRAME_FULL)
+            pMonitor->m_forceFullFrames = std::max(pMonitor->m_forceFullFrames, 1);
+        else if (pMonitor->m_srWeave->stoppedWeaving())
+            pMonitor->m_forceFullFrames = std::max(pMonitor->m_forceFullFrames, Monitor::DAMAGE_RING_PREVIOUS_LEN + 1);
+    }
+    const bool SRWEAVES  = srFrame != SrWeave::WEAVE_FRAME_NONE;
+    const bool SRREWEAVE = srFrame == SrWeave::WEAVE_FRAME_REWEAVE;
 
     // if we have no tracking or full tracking, invalidate the entire monitor
     if (*PDAMAGETRACKINGMODE == DAMAGE_TRACKING_NONE || *PDAMAGETRACKINGMODE == DAMAGE_TRACKING_MONITOR || pMonitor->m_forceFullFrames > 0 || damageBlinkCleanup > 0 ||
@@ -2833,16 +2862,9 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
     // render data. This is layered stereo, not an image-space warp: what a raised window uncovers
     // is drawn, because it was always going to be drawn (§6.1).
     //
-    // stereo:sr (docs/openxr/13-stereo-sr.md §5) asks its weave controller instead: the second
-    // composite is only worth drawing on a frame that will be woven, and the controller owns the
-    // lens hysteresis that decides that. A frame that is not woven is exactly a stereo:off frame.
-    const bool STEREOCONTENT = stereoContentActive(pMonitor);
-    bool       srWeaves      = false;
-    if UNLIKELY (pMonitor->m_srWeave) {
-        const bool WANT3D = STEREOCONTENT && pMonitor->m_dpmsStatus && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
-        srWeaves          = pMonitor->m_srWeave->beginFrame(WANT3D);
-    }
-    const int     PANES      = Monitor::Stereo::weavesOffscreen(pMonitor->m_stereoMode) ? (srWeaves && STEREOCONTENT ? 2 : 1) :
+    // stereo:sr (docs/openxr/13-stereo-sr.md §5) asked its weave controller above: two panes only on
+    // a frame that composites and weaves, none drawn at all on a re-weave.
+    const int     PANES      = Monitor::Stereo::weavesOffscreen(pMonitor->m_stereoMode) ? (SRWEAVES && !SRREWEAVE && STEREOCONTENT ? 2 : 1) :
                                                                                           ((depthProducerActive(pMonitor) || STEREOCONTENT) ? pMonitor->stereoPaneCount() : 1);
     const CRegion PANEDAMAGE = ctx.m_data.damage;
 
@@ -2852,7 +2874,9 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
     // the frame is flat. Reporting PANES there would claim a stereo frame that was never presented,
     // and it is the only witness anything outside the process has — every capture protocol is
     // sized at the pane by design (§3.6), so no client can see the pair.
-    pMonitor->m_stereoComposites = 1;
+    // (a re-weave composites nothing: it keeps the last frame's count)
+    if (!SRREWEAVE)
+        pMonitor->m_stereoComposites = 1;
 
     // the damage-blink tick, resolved before the loop and advanced after it — see the draw below
     const bool DRAWDAMAGEBLINK = *PDAMAGEBLINK && damageBlinkCleanup == 0;
@@ -3011,12 +3035,12 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
         pMonitor->m_tearingState.busy = true;
 
     // stereo:sr: a woven picture depends on where the viewer's eyes are, so a weaving monitor
-    // repaints every refresh even when nothing on it changed, and a debounce that is running needs
-    // the frame that ends it (docs/openxr/13-stereo-sr.md §5.4)
-    if UNLIKELY (pMonitor->m_srWeave && pMonitor->m_srWeave->wantsContinuousFrames()) {
-        damageMonitor(pMonitor);
+    // presents every refresh even when nothing on it changed, and a debounce that is running needs
+    // the frame that ends it (docs/openxr/13-stereo-sr.md §5.3). Scheduled, not damaged: an
+    // unchanged scene is re-woven, not composited again. The first weaving frame of a run gets its
+    // full repaint from beginFrame's FULL answer.
+    if UNLIKELY (pMonitor->m_srWeave && pMonitor->m_srWeave->wantsContinuousFrames())
         pMonitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_RENDER_MONITOR);
-    }
 
     if (*PDAMAGEBLINK || *PVFR == 0 || pMonitor->m_pendingFrame)
         pMonitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_RENDER_MONITOR);

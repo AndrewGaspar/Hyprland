@@ -17,7 +17,9 @@
 
 #include <drm_fourcc.h>
 #include <fcntl.h>
+#include <linux/sync_file.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <spawn.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -86,6 +88,25 @@ static bool fenceSignalled(const CFileDescriptor& fence) {
 
 static CFileDescriptor dupFd(int fd) {
     return CFileDescriptor{fcntl(fd, F_DUPFD_CLOEXEC, 0)};
+}
+
+// one sync_file that signals when both do; `b` alone if the kernel refuses the merge (then the
+// caller has lost `a`'s ordering, which only ever guards a read-after-read)
+static CFileDescriptor mergeFences(CFileDescriptor&& a, CFileDescriptor&& b) {
+    if (!a.isValid() || fenceSignalled(a))
+        return std::move(b);
+    if (!b.isValid())
+        return std::move(a);
+    sync_merge_data data{};
+    std::strncpy(data.name, "hypxr-srweave", sizeof(data.name) - 1);
+    data.fd2 = b.get();
+    if (ioctl(a.get(), SYNC_IOC_MERGE, &data) < 0)
+        return std::move(b);
+    return CFileDescriptor{data.fence};
+}
+
+static int64_t nowUs() {
+    return sc<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 // the render node the compositor renders on; the helper weaves on exactly that GPU
@@ -162,6 +183,10 @@ CWeaveController::CWeaveController(PHLMONITOR monitor) : m_monitor(monitor) {
         LOG(Log::DEBUG, "{}: lens OFF (output dark)", tag());
         send(SSetLens{.want = LENS_OFF});
     });
+
+    // the vblank clock the weave's target time is predicted from
+    m_presentedListener = monitor->m_events.presented.listen(
+        [this](const Time::steady_tp& when) { m_lastPresentNs = sc<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count()); });
 
     LOG(Log::DEBUG, "{}: stereo:sr enabled, starting the weave helper", tag());
     spawn();
@@ -313,7 +338,9 @@ void CWeaveController::lost(const std::string& reason) {
     terminateHelper(std::move(m_pidfd));
     releaseRings(false);
     teardownProcess();
-    m_status = {};
+    m_status     = {};
+    m_frameWeave = 0;
+    m_sentUs.clear();
 
     armSpawnTimer();
     if (const auto MON = m_monitor.lock())
@@ -529,6 +556,7 @@ void CWeaveController::releaseRings(bool tellHelper) {
     m_inputChain.reset();
     m_outputChain.reset();
     m_ringsReady = false;
+    m_lastInput.reset();
 }
 
 void CWeaveController::onImportResult(const SImportResult& res) {
@@ -592,7 +620,7 @@ void CWeaveController::reapSlots() {
 
 // --- the frame -----------------------------------------------------------------------------
 
-bool CWeaveController::beginFrame(bool want3D) {
+eWeaveFrame CWeaveController::beginFrame(bool want3D, bool sceneChanged) {
     const auto   NOW = nowMs();
 
     static auto  PONDELAY  = CConfigValue<Config::INTEGER>("stereo_sr:lens_on_delay_ms");
@@ -612,11 +640,18 @@ bool CWeaveController::beginFrame(bool want3D) {
             sc<int>(MON->m_transform), m_status.panelWidth, m_status.panelHeight);
     }
 
-    m_frameWeaves = m_state.beginFrame(NOW, want3D, canWeave());
+    static auto PREWEAVE = CConfigValue<Config::BOOL>("stereo_sr:reweave");
+    static auto PWAIT    = CConfigValue<Config::INTEGER>("stereo_sr:present_wait_us");
+    m_presentWaitBudget  = std::max<int64_t>(0, *PWAIT);
+    m_frameWeave         = 0;
+
+    const bool WEAVES = m_state.beginFrame(NOW, want3D, canWeave());
 
     // a woven frame is only good for the moment it was woven for: once weaving stops, finished
-    // outputs go back to the ring so the next 3D session cannot open on a stale one
-    if (!m_frameWeaves) {
+    // outputs go back to the ring so the next 3D session cannot open on a stale one, and the last
+    // packed input no longer holds the scene (2D frames composite one pane, and not into it)
+    if (!WEAVES) {
+        m_lastInput.reset();
         for (auto& s : m_outputs) {
             if (s.state == SLOT_READY || (s.state == SLOT_DONE && fenceSignalled(s.fence))) {
                 s.state = SLOT_FREE;
@@ -624,15 +659,45 @@ bool CWeaveController::beginFrame(bool want3D) {
             }
         }
     }
-    return m_frameWeaves;
+
+    m_frameKind = weaveFrameKind(WEAVES, *PREWEAVE, sceneChanged, haveReweaveSource());
+    if (m_frameKind == WEAVE_FRAME_REWEAVE)
+        ++m_counters.reweaves;
+    return m_frameKind;
+}
+
+bool CWeaveController::stoppedWeaving() const {
+    return m_state.stoppedWeaving();
+}
+
+bool CWeaveController::frameReweaves() const {
+    return m_frameKind == WEAVE_FRAME_REWEAVE;
+}
+
+bool CWeaveController::haveReweaveSource() const {
+    if (!m_lastInput || !m_socket.isValid())
+        return false;
+    const auto STATE = m_inputs[*m_lastInput].state;
+    if (STATE != SLOT_FREE && STATE != SLOT_DONE && STATE != SLOT_BUSY)
+        return false;
+    // and the frame needs something to show if the helper misses it: a re-weave frame has no
+    // composite of its own to fall back on
+    return std::ranges::any_of(m_outputs, [](const SSlot& o) { return o.state == SLOT_READY || o.state == SLOT_DONE; });
 }
 
 std::optional<CWeaveController::SFrameSlots> CWeaveController::acquireSlots() {
-    if (!m_frameWeaves || !m_socket.isValid())
+    if (m_frameKind == WEAVE_FRAME_NONE || !m_socket.isValid())
         return std::nullopt;
     reapSlots();
 
+    const bool            REWEAVE = m_frameKind == WEAVE_FRAME_REWEAVE;
     std::optional<size_t> in, out;
+    // a re-weave reads the last packed input, unless the helper has not answered that input's
+    // previous weave yet: then it is behind, and this frame shows the newest weave it has
+    if (REWEAVE && m_inputs[*m_lastInput].state == SLOT_BUSY)
+        return std::nullopt;
+    if (REWEAVE)
+        in = m_lastInput;
     for (size_t i = 0; i < m_inputs.size() && !in; ++i) {
         if (m_inputs[i].state == SLOT_FREE)
             in = i;
@@ -641,75 +706,143 @@ std::optional<CWeaveController::SFrameSlots> CWeaveController::acquireSlots() {
         if (m_outputs[i].state == SLOT_FREE)
             out = i;
     }
-    if (!in || !out)
-        return std::nullopt; // the helper is behind: present the last woven frame again
+    if (!in || !out) {
+        // the helper is behind: present the last woven frame again. A scene that changed and
+        // could not be packed is in no input, so there is nothing to re-weave: the next frame
+        // composites again (weaveFrameKind's FULL without a source).
+        if (!REWEAVE)
+            m_lastInput.reset();
+        return std::nullopt;
+    }
 
-    return SFrameSlots{.input = m_inputs[*in].buffer, .inputFormat = INPUT_FORMAT, .inputIdx = *in, .outputIdx = *out, .paneW = m_pane.width, .paneH = m_pane.height};
+    return SFrameSlots{
+        .input       = m_inputs[*in].buffer,
+        .inputFormat = INPUT_FORMAT,
+        .inputIdx    = *in,
+        .outputIdx   = *out,
+        .paneW       = m_pane.width,
+        .paneH       = m_pane.height,
+        .reweave     = REWEAVE,
+    };
 }
 
-SP<Render::ITexture> CWeaveController::presentableTexture() {
-    if (!m_frameWeaves)
-        return nullptr;
+uint64_t CWeaveController::targetPresentNs(bool sameFrame) const {
+    const auto MON     = m_monitor.lock();
+    const auto REFRESH = MON && MON->m_refreshRate > 0 ? MON->m_refreshRate : 60.0;
+    const auto PERIOD  = sc<int64_t>(1e9 / REFRESH);
+    const auto NOWNS   = sc<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 
-    // promote the newest finished output; everything older goes back to the ring
-    SSlot* newest = nullptr;
-    for (auto& s : m_outputs) {
-        if (s.state == SLOT_DONE && fenceSignalled(s.fence) && (!newest || s.frameId > newest->frameId))
-            newest = &s;
-    }
-    if (newest) {
-        for (auto& s : m_outputs) {
-            if (&s == newest)
-                continue;
-            if ((s.state == SLOT_READY) || (s.state == SLOT_DONE && s.frameId < newest->frameId && fenceSignalled(s.fence))) {
-                s.state = SLOT_FREE;
-                s.fence.reset();
-            }
-        }
-        newest->state = SLOT_READY;
-        newest->fence.reset();
-    }
+    // the next vblank on the output's own clock when it presented recently, else one refresh out
+    int64_t next = NOWNS + PERIOD;
+    if (m_lastPresentNs > 0 && NOWNS >= m_lastPresentNs && NOWNS - m_lastPresentNs < 1'000'000'000)
+        next = m_lastPresentNs + (((NOWNS - m_lastPresentNs) / PERIOD) + 1) * PERIOD;
 
-    for (auto& s : m_outputs) {
-        if (s.state != SLOT_READY)
-            continue;
-        if (!s.texture)
-            s.texture = g_pHyprRenderer->createTexture(s.buffer->dmabuf(), true);
-        return s.texture;
-    }
-    return nullptr;
+    // same frame: this commit is on the panel at the next vblank; one behind: the next frame's is
+    return sc<uint64_t>(sameFrame ? next : next + PERIOD);
 }
 
 void CWeaveController::submit(const SFrameSlots& slots, CFileDescriptor&& acquire) {
-    const auto MON = m_monitor.lock();
-    if (!MON)
+    if (!m_monitor.lock())
         return;
 
-    auto& in  = m_inputs[slots.inputIdx];
-    auto& out = m_outputs[slots.outputIdx];
+    auto&      in        = m_inputs[slots.inputIdx];
+    auto&      out       = m_outputs[slots.outputIdx];
+    const bool SAMEFRAME = m_gpuWait && m_state.presentWaitUs(m_presentWaitBudget) > 0;
 
-    // C1 presents this weave one refresh from now
-    const double REFRESH = MON->m_refreshRate > 0 ? MON->m_refreshRate : 60.0;
-    const auto   PERIOD  = sc<uint64_t>(1e9 / REFRESH);
-    const auto   NOWNS   = sc<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-
-    SWeave       w{
+    SWeave     w{
         .frameId         = ++m_frameCounter,
         .inputId         = in.id,
         .outputId        = out.id,
+        .flags           = slots.reweave && m_status.protocol >= 2 ? sc<uint32_t>(WEAVE_INPUT_UNCHANGED) : 0U,
         .originX         = 0,
         .originY         = 0,
-        .targetPresentNs = NOWNS + (2 * PERIOD),
+        .targetPresentNs = targetPresentNs(SAMEFRAME),
         .acquireFence    = std::move(acquire),
     };
-    if (!send(w))
-        return; // a full socket: this frame simply is not woven; the stall check catches a dead helper
+    if (!send(w)) {
+        // a full socket: this frame simply is not woven; the stall check catches a dead helper.
+        // A packed scene that never reached the helper is not a re-weave source.
+        if (!slots.reweave)
+            m_lastInput.reset();
+        return;
+    }
 
+    // a re-weave may read an input whose previous weave is still on the GPU: keep that fence, the
+    // new one is merged into it when its answer comes (onWeaveDone)
     in.state    = SLOT_BUSY;
     in.frameId  = w.frameId;
     out.state   = SLOT_BUSY;
     out.frameId = w.frameId;
+    if (!slots.reweave)
+        m_lastInput = slots.inputIdx;
+    m_frameWeave = w.frameId;
+    m_sentUs.emplace_back(w.frameId, nowUs());
     m_state.onWeaveSent(nowMs());
+}
+
+void CWeaveController::waitForWeave(uint64_t frameId, int64_t budgetUs) {
+    // the one place the compositor waits for the helper: a bounded wait for an answer that
+    // normally takes ~0.25 ms (the helper records and submits; the GPU work is waited on by the
+    // GPU). Anything else that arrives meanwhile is handled as the event loop would.
+    const auto DEADLINE = nowUs() + budgetUs;
+    while (m_socket.isValid() && m_lastAnswered < frameId) {
+        const auto LEFT = DEADLINE - nowUs();
+        if (LEFT <= 0)
+            break;
+        pollfd     p{.fd = m_socket.get(), .events = POLLIN, .revents = 0};
+        const auto TS = timespec{.tv_sec = LEFT / 1'000'000, .tv_nsec = (LEFT % 1'000'000) * 1000};
+        const int  RC = ppoll(&p, 1, &TS, nullptr);
+        if (RC < 0 && errno != EINTR)
+            break;
+        if (RC > 0)
+            onSocketReadable();
+    }
+}
+
+CWeaveController::SPresent CWeaveController::takePresent(bool gpuWait) {
+    SPresent out;
+    m_gpuWait = gpuWait;
+    if (m_frameKind == WEAVE_FRAME_NONE)
+        return out;
+
+    // without a GPU-side wait the same-frame present has nothing to stand on: show only weaves the
+    // GPU has finished (Phase C's one-behind path), vendor-neutral by capability
+    if (gpuWait && m_frameWeave) {
+        const auto BUDGET = m_state.presentWaitUs(m_presentWaitBudget);
+        if (BUDGET > 0)
+            waitForWeave(m_frameWeave, BUDGET);
+    }
+
+    // the newest woven output: this frame's if its answer is in, else the previous one. Its
+    // release fence may still be pending; the caller's draw waits for it on the GPU.
+    SSlot* newest = nullptr;
+    for (auto& s : m_outputs) {
+        const bool USABLE = s.state == SLOT_READY || (s.state == SLOT_DONE && (gpuWait || fenceSignalled(s.fence)));
+        if (USABLE && (!newest || s.frameId > newest->frameId))
+            newest = &s;
+    }
+    if (!newest)
+        return out;
+
+    // everything older goes back to the ring once the helper is done writing it
+    for (auto& s : m_outputs) {
+        if (&s == newest)
+            continue;
+        if (s.state == SLOT_READY || (s.state == SLOT_DONE && s.frameId < newest->frameId && fenceSignalled(s.fence))) {
+            s.state = SLOT_FREE;
+            s.fence.reset();
+        }
+    }
+    if (newest->state == SLOT_DONE) {
+        out.waitFence = std::move(newest->fence);
+        newest->state = SLOT_READY;
+    }
+
+    if (!newest->texture)
+        newest->texture = g_pHyprRenderer->createTexture(newest->buffer->dmabuf(), true);
+    out.texture = newest->texture;
+    out.current = m_frameWeave != 0 && newest->frameId == m_frameWeave;
+    return out;
 }
 
 void CWeaveController::onWeaveDone(SWeaveDone& done) {
@@ -718,11 +851,24 @@ void CWeaveController::onWeaveDone(SWeaveDone& done) {
     if (!OK)
         LOG(Log::WARN, "{}: weave {} failed (status {})", tag(), done.frameId, done.status);
 
+    // answers come in order: drop the send times up to this one, timing this one
+    int64_t rtt = -1;
+    while (!m_sentUs.empty() && m_sentUs.front().first <= done.frameId) {
+        if (m_sentUs.front().first == done.frameId)
+            rtt = nowUs() - m_sentUs.front().second;
+        m_sentUs.pop_front();
+    }
+    if (rtt >= 0) {
+        m_state.onWeaveAnswered(rtt, m_presentWaitBudget);
+        m_counters.lastRttUs = sc<uint64_t>(rtt);
+    }
+    m_lastAnswered = std::max(m_lastAnswered, done.frameId);
+
     for (auto& s : m_inputs) {
         if (s.state != SLOT_BUSY || s.frameId != done.frameId)
             continue;
         s.state = SLOT_DONE;
-        s.fence = done.releaseFence.isValid() ? dupFd(done.releaseFence.get()) : CFileDescriptor{};
+        s.fence = mergeFences(std::move(s.fence), done.releaseFence.isValid() ? dupFd(done.releaseFence.get()) : CFileDescriptor{});
     }
     for (auto& s : m_outputs) {
         if (s.state != SLOT_BUSY || s.frameId != done.frameId)
@@ -733,11 +879,17 @@ void CWeaveController::onWeaveDone(SWeaveDone& done) {
     m_status.tracking = done.tracking;
 }
 
-void CWeaveController::framePresented(bool woven) {
-    const auto CMD = m_state.endFrame(woven);
+void CWeaveController::framePresented(const SPresent& presented) {
+    const bool WOVEN = presented.texture != nullptr;
+    if (WOVEN)
+        ++m_counters.woven;
+    if (presented.current)
+        ++m_counters.sameFrame;
+
+    const auto CMD = m_state.endFrame(WOVEN);
     if (CMD == LENS_CMD_NONE)
         return;
-    LOG(Log::DEBUG, "{}: lens {} ({} frame on screen)", tag(), CMD == LENS_CMD_ON ? "ON" : "OFF", woven ? "a woven" : "a 2D");
+    LOG(Log::DEBUG, "{}: lens {} ({} frame on screen)", tag(), CMD == LENS_CMD_ON ? "ON" : "OFF", WOVEN ? "a woven" : "a 2D");
     send(SSetLens{.want = CMD == LENS_CMD_ON ? LENS_ON : LENS_OFF});
 }
 
@@ -751,10 +903,15 @@ std::string CWeaveController::describe(bool json) const {
     const char* LENS   = lensName(m_status.lens);
     if (json)
         return std::format("\n    \"srHelper\": \"{}\",\n    \"srHelperPid\": {},\n    \"srHelperState\": \"{}\",\n    \"srWeaving\": {},\n    \"srLensRequested\": {},\n    "
-                           "\"srLens\": \"{}\",\n    \"srTracking\": {},\n    \"srPane\": \"{}x{}\",\n    \"srPanel\": \"{}x{}\",\n    \"srLosses\": {},",
+                           "\"srLens\": \"{}\",\n    \"srTracking\": {},\n    \"srPane\": \"{}x{}\",\n    \"srPanel\": \"{}x{}\",\n    \"srLosses\": {},\n    "
+                           "\"srProtocol\": {},\n    \"srFramesWoven\": {},\n    \"srSameFrame\": {},\n    \"srReweaves\": {},\n    \"srLateStreak\": {},\n    "
+                           "\"srRttUs\": {},",
                            HELPER, m_pid, REMOTE, m_state.weaving() ? "true" : "false", m_state.lensOnRequested() ? "true" : "false", LENS, m_status.tracking, m_pane.width,
-                           m_pane.height, m_status.panelWidth, m_status.panelHeight, m_state.consecutiveLosses());
-    return std::format("\n\tsr: helper {} (pid {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, losses {}{}", HELPER, m_pid, REMOTE,
-                       m_state.weaving() ? "yes" : "no", m_state.lensOnRequested() ? "on" : "off", LENS, m_pane.width, m_pane.height, m_status.panelWidth, m_status.panelHeight,
-                       m_state.consecutiveLosses(), m_lastLoss.empty() ? "" : std::format(" (last: {})", m_lastLoss));
+                           m_pane.height, m_status.panelWidth, m_status.panelHeight, m_state.consecutiveLosses(), m_status.protocol, m_counters.woven, m_counters.sameFrame,
+                           m_counters.reweaves, m_state.lateStreak(), m_counters.lastRttUs);
+    return std::format("\n\tsr: helper {} (pid {}, {}), weaving {}, lens requested {} (panel reports {}), pane {}x{} of {}x{}, losses {}{}\n\tsr frames: woven {} (same "
+                       "frame {}), re-weaves {}, last answer {} us{}",
+                       HELPER, m_pid, REMOTE, m_state.weaving() ? "yes" : "no", m_state.lensOnRequested() ? "on" : "off", LENS, m_pane.width, m_pane.height, m_status.panelWidth,
+                       m_status.panelHeight, m_state.consecutiveLosses(), m_lastLoss.empty() ? "" : std::format(" (last: {})", m_lastLoss), m_counters.woven, m_counters.sameFrame,
+                       m_counters.reweaves, m_counters.lastRttUs, m_state.lateStreak() > 0 ? std::format(", {} late in a row", m_state.lateStreak()) : "");
 }

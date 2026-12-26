@@ -57,6 +57,8 @@
 #include <xf86drm.h>
 #include <fcntl.h>
 #include <gbm.h>
+#include <poll.h>
+#include <array>
 #include <filesystem>
 #include <cstring>
 #include "./shaders/Shaders.hpp"
@@ -950,26 +952,34 @@ void CHyprOpenGLImpl::end(CRenderContext& ctx) {
             };
 
             if UNLIKELY (Monitor::Stereo::weavesOffscreen(PMONITOR->m_stereoMode) && !ctx.m_gl.fakeFrame) {
-                // stereo:sr (docs/openxr/13-stereo-sr.md §5). The scanout holds ONE picture: the
-                // newest woven output the helper has finished (C1: one refresh behind), or plain 2D
-                // — pane 0, resolved exactly as the stock path below resolves its one composite. On
-                // a frame that weaves, both panes are first packed side by side into a weave-input
-                // dmabuf at the helper's pane size, and handed over behind an EGL fence created
-                // after the present blit, so that the fence also covers this frame's read of the
-                // output slot it presents.
+                // stereo:sr (docs/openxr/13-stereo-sr.md §5.3). The scanout holds ONE picture: this
+                // frame's woven output, or plain 2D — pane 0, resolved exactly as the stock path
+                // below resolves its one composite. A frame that weaves first packs both panes side
+                // by side into a weave-input dmabuf at the helper's pane size (a re-weave packs
+                // nothing: the last input still holds the scene), hands it over behind an EGL fence,
+                // waits a bounded time for the helper's answer, and draws the woven output behind
+                // the helper's release fence on the GPU. That fence then rides into the output's
+                // in-fence with the rest of the frame. A late helper means the previous weave is
+                // shown, one refresh old.
                 const auto SR                  = PMONITOR->m_srWeave.get();
+                const bool REWEAVE             = SR && SR->frameReweaves();
                 const bool PERPANE             = !ctx.m_data.stereoPaneFBs.empty();
                 const auto LASTTEX             = ctx.m_data.currentFB->getTexture();
-                PMONITOR->m_stereoContentPanes = ctx.m_data.stereoContentDrawn && PERPANE;
+                const auto FULLDAMAGE          = CRegion{0, 0, PMONITOR->m_transformedSize.x, PMONITOR->m_transformedSize.y};
+                if (!REWEAVE)
+                    PMONITOR->m_stereoContentPanes = ctx.m_data.stereoContentDrawn && PERPANE;
 
-                SResolvedComposite pane0 = RESOLVE(PERPANE ? ctx.m_data.stereoPaneFBs[0]->getTexture() : LASTTEX);
-                auto               slots = SR ? SR->acquireSlots() : std::nullopt;
-                if (slots) {
+                // a re-weave composited nothing: its work buffer holds no picture to resolve
+                SResolvedComposite pane0;
+                if (!REWEAVE)
+                    pane0 = RESOLVE(PERPANE ? ctx.m_data.stereoPaneFBs[0]->getTexture() : LASTTEX);
+                auto slots = SR ? SR->acquireSlots() : std::nullopt;
+                if (slots && !slots->reweave) {
                     const auto RB = g_pHyprRenderer->getOrCreateRenderbuffer(slots->input, slots->inputFormat);
                     if (RB && RB->good()) {
                         // the pack is a scaled copy of whole panes: scissor nothing away
                         const CRegion SAVEDDAMAGE = ctx.m_data.damage;
-                        ctx.m_data.damage         = CRegion{0, 0, PMONITOR->m_transformedSize.x, PMONITOR->m_transformedSize.y};
+                        ctx.m_data.damage         = FULLDAMAGE;
                         for (int i = 0; i < 2; ++i) {
                             SResolvedComposite pane1;
                             if (i == 1 && PERPANE)
@@ -990,33 +1000,8 @@ void CHyprOpenGLImpl::end(CRenderContext& ctx) {
                     }
                 }
 
-                const auto WOVEN = SR ? SR->presentableTexture() : nullptr;
-
-                // captures and mirrors read the mirror buffer, never the scanout: give them the
-                // picture stereo_sr:capture asks for (§13.6), before the fence below is created so
-                // that it also covers this read of the output slot
-                if UNLIKELY (SRPANES && PMONITOR->needsACopyFB()) {
-                    static auto PCAPTURE = CConfigValue<Config::INTEGER>("stereo_sr:capture");
-                    const auto  MODE     = SrWeave::captureModeFor(*PCAPTURE, WOVEN != nullptr);
-                    if (saveStereoSrMirror(ctx, monbox, MODE, ctx.m_data.stereoPaneFBs[0]->getTexture(), LASTTEX, WOVEN)) {
-                        PMONITOR->resources()->markMirrorFBUpdated();
-                        if (SrWeave::captureNeedsFullRefresh(MODE))
-                            PMONITOR->resources()->markMirrorFBStale();
-                    } else
-                        PMONITOR->resources()->invalidateMirrorFB();
-                }
-
-                BINDOUTPUT();
-                if (WOVEN) {
-                    // the woven image is final panel pixels: no CM, no scaling, the whole output
-                    const CRegion SAVEDDAMAGE = ctx.m_data.damage;
-                    ctx.m_data.damage         = CRegion{0, 0, PMONITOR->m_transformedSize.x, PMONITOR->m_transformedSize.y};
-                    renderTexturePrimitive(ctx, WOVEN, CBox{{}, PMONITOR->m_transformedSize});
-                    ctx.m_data.damage = SAVEDDAMAGE;
-                } else
-                    BLIT(pane0);
-                RELEASE(pane0);
-
+                // the fence covers the pack and every earlier GL read of the output slot the helper
+                // is about to write (that slot was last presented by an earlier frame)
                 if (slots) {
                     Hyprutils::OS::CFileDescriptor fence;
                     if (m_exts.EGL_ANDROID_native_fence_sync_ext) {
@@ -1027,8 +1012,50 @@ void CHyprOpenGLImpl::end(CRenderContext& ctx) {
                         glFinish(); // no fence to hand over: the helper may read the input the moment it gets it
                     SR->submit(*slots, std::move(fence));
                 }
+
+                // the GPU-side wait is EGL_ANDROID_native_fence_sync (amdgpu, i915/xe and nvidia-drm
+                // all expose it); without it the controller falls back to one refresh behind
+                auto present = SR ? SR->takePresent(m_exts.EGL_ANDROID_native_fence_sync_ext) : SrWeave::CWeaveController::SPresent{};
+                if (present.texture && present.waitFence.isValid() && !waitForFenceOnGPU(present.waitFence)) {
+                    // the import failed at run time: wait on the CPU, bounded; an output still being
+                    // written is not shown
+                    pollfd p{.fd = present.waitFence.get(), .events = POLLIN, .revents = 0};
+                    if (poll(&p, 1, 4) != 1) {
+                        LOG(Log::WARN, "stereo:sr {}: the woven frame is not finished, showing 2D", PMONITOR->m_name);
+                        present.texture.reset();
+                        present.current = false;
+                    }
+                }
+
+                // captures and mirrors read the mirror buffer, never the scanout: give them the
+                // picture stereo_sr:capture asks for (§13.6). After the GPU wait above, so that a
+                // woven capture reads the helper's finished output, and before the present below
+                // replaces the frame's damage. Like the present's, this read of the output slot is
+                // covered by the fence of the later frame that hands the slot back to the helper.
+                if UNLIKELY (SRPANES && PMONITOR->needsACopyFB()) {
+                    static auto PCAPTURE = CConfigValue<Config::INTEGER>("stereo_sr:capture");
+                    const auto  MODE     = SrWeave::captureModeFor(*PCAPTURE, present.texture != nullptr);
+                    if (saveStereoSrMirror(ctx, monbox, MODE, ctx.m_data.stereoPaneFBs[0]->getTexture(), LASTTEX, present.texture)) {
+                        PMONITOR->resources()->markMirrorFBUpdated();
+                        if (SrWeave::captureNeedsFullRefresh(MODE))
+                            PMONITOR->resources()->markMirrorFBStale();
+                    } else
+                        PMONITOR->resources()->invalidateMirrorFB();
+                }
+
+                BINDOUTPUT();
+                if (present.texture) {
+                    // the woven image is final panel pixels: no CM, no scaling, the whole output
+                    ctx.m_data.damage = FULLDAMAGE;
+                    renderTexturePrimitive(ctx, present.texture, CBox{{}, PMONITOR->m_transformedSize});
+                } else if (!REWEAVE)
+                    BLIT(pane0);
+                // (a re-weave with nothing woven to show: the helper went away mid-frame, and the
+                // loss already asked for a full 2D frame next; this buffer keeps what it held)
+                RELEASE(pane0);
+
                 if (SR)
-                    SR->framePresented(WOVEN != nullptr);
+                    SR->framePresented(present);
             } else if UNLIKELY (PMONITOR->isStereo() && !ctx.m_gl.fakeFrame) {
                 // stereo pack (research/24 §3.3(i)): everything above is ONE pane; assemble the
                 // mode-sized scanout frame with one blit per pane. The destination box is expressed as
@@ -2930,6 +2957,30 @@ float SRenderModifData::combinedScale() {
         } catch (std::bad_any_cast& e) { LOG(Log::ERR, "BUG THIS OR PLUGIN ERROR: caught a bad_any_cast in SRenderModifData::combinedScale!"); }
     }
     return scale;
+}
+
+bool CHyprOpenGLImpl::waitForFenceOnGPU(const Hyprutils::OS::CFileDescriptor& fence) {
+    if (!fence.isValid() || !m_exts.EGL_ANDROID_native_fence_sync_ext)
+        return false;
+
+    // EGL takes the fd on success, so hand it a duplicate
+    auto dup = fence.duplicate();
+    if (!dup.isValid())
+        return false;
+    const std::array<EGLint, 3> ATTRIBS = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, dup.get(), EGL_NONE};
+    EGLSyncKHR                  sync    = m_proc.eglCreateSyncKHR(m_eglDisplay, EGL_SYNC_NATIVE_FENCE_ANDROID, ATTRIBS.data());
+    if (sync == EGL_NO_SYNC_KHR) {
+        LOG(Log::ERR, "waitForFenceOnGPU: eglCreateSyncKHR failed: 0x{:x}", sc<int>(eglGetError()));
+        return false;
+    }
+    dup.take(); // owned by the EGLSync now
+
+    const bool OK = m_proc.eglWaitSyncKHR(m_eglDisplay, sync, 0) == EGL_TRUE;
+    if (!OK)
+        LOG(Log::ERR, "waitForFenceOnGPU: eglWaitSyncKHR failed: 0x{:x}", sc<int>(eglGetError()));
+    if (m_proc.eglDestroySyncKHR(m_eglDisplay, sync) != EGL_TRUE)
+        LOG(Log::ERR, "waitForFenceOnGPU: eglDestroySyncKHR failed");
+    return OK;
 }
 
 UP<CEGLSync> CEGLSync::create() {

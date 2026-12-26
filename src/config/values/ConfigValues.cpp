@@ -857,6 +857,11 @@ std::vector<SP<IValue>> Values::getConfigValues() {
                 "what screenshots, screen sharing and mirrors of a stereo:sr panel get while it shows 3D: 2d (the left eye, what a 2D screen shows), sbs (half side-by-side: "
                 "left eye in the left half, right eye in the right half) or woven (the lenticular image the panel scans out)",
                 0, {.min = 0, .max = 2, .map = OptionMap{{"2d", 0}, {"sbs", 1}, {"woven", 2}}}),
+        MS<Int>("stereo_sr:present_wait_us",
+                "how long a weaving frame may wait for its own weave before it shows the previous one (0 = always show the previous weave, one refresh behind)", 4000,
+                {.min = 0, .max = 16000}),
+        MS<Bool>("stereo_sr:reweave", "on a frame where nothing changed, weave the last composite again for the new eye position instead of compositing both eyes again",
+                 true),
 
         /*
          * openxr:

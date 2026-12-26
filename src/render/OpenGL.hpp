@@ -194,6 +194,9 @@ namespace Render::GL {
         bool begin(CRenderContext& ctx, PHLMONITOR, const CRegion& damage, SP<IFramebuffer> fb = nullptr, std::optional<CRegion> finalDamage = {});
         void beginSimple(CRenderContext& ctx, PHLMONITOR, const CRegion& damage, SP<IRenderbuffer> rb = nullptr, SP<IFramebuffer> fb = nullptr);
         void end(CRenderContext& ctx);
+        // make every GL command issued after this wait on the GPU for `fence` (a sync_file); false
+        // when the driver cannot, and the caller must wait on the CPU instead
+        bool waitForFenceOnGPU(const Hyprutils::OS::CFileDescriptor& fence);
 
         void renderRect(CRenderContext& ctx, const CBox&, const CHyprColor&, SRectRenderData data);
         void renderTexture(CRenderContext& ctx, SP<ITexture>, const CBox&, STextureRenderData data);
