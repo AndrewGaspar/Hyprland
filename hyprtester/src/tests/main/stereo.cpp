@@ -2409,6 +2409,164 @@ TEST_CASE(stereoSrSameFrameAndReweave) {
     EXPECT(monitorField(SR_MON, "srWeaving"), std::string("true"));
 }
 
+// stereoSrVrrIn3D — VRR while weaving (docs/openxr/13-stereo-sr.md §5.6), driven by the fake
+// helper. A headless output has no real adaptive sync; like any output the user created it counts
+// as VRR whenever VRR is configured (Hyprland's m_vrrActive), which is enough to pin the pacing:
+// with misc:vrr on, a still weaving scene is re-woven at stereo_sr:vrr_min_hz, not every vblank,
+// and the VRR gate never engages; damage still presents at once; stereo_sr:vrr_in_3d = false, or
+// VRR off for the monitor, is the fixed-refresh path with the VRR gate and its 10 s hold.
+TEST_CASE(stereoSrVrrIn3D) {
+    constexpr const char* SR_MON     = "HYPRTEST-SR-VRR";
+    constexpr const char* MIRROR_MON = "HYPRTEST-SR-VRR-MIRROR";
+    const std::string     FAKE   = binaryDir + "/../tools/hypxr-srweave/hypxr-srweave-fake";
+    if (access(FAKE.c_str(), X_OK) != 0) {
+        NLog::log("{}{} not built: skipping the stereo:sr VRR case", Colors::YELLOW, FAKE);
+        return;
+    }
+
+    const auto srWait = [&](const std::string& key, const std::string& want, int seconds = 8) {
+        for (int i = 0; i < seconds * 10; ++i) {
+            if (monitorField(SR_MON, key) == want)
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        NLog::log("{}{} stayed '{}' (wanted '{}')", Colors::YELLOW, key, monitorField(SR_MON, key), want);
+        return false;
+    };
+    const auto num = [&](const std::string& key) -> long long {
+        try {
+            return std::stoll(monitorField(SR_MON, key));
+        } catch (...) { return -1; }
+    };
+    const auto listed = [&](const char* name) { return getFromSocket("/monitors all").contains(std::format("Monitor {} (", name)); };
+    // woven frames and re-weaves over `ms` of a still scene
+    struct SRate {
+        long long woven = 0, reweaves = 0;
+    };
+    const auto measure = [&](const char* label, int ms) {
+        const auto W0 = num("srFramesWoven"), R0 = num("srReweaves");
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        const SRate R = {.woven = num("srFramesWoven") - W0, .reweaves = num("srReweaves") - R0};
+        NLog::log("{}stereo:sr pacing [{}]: {} woven frames in {} ms ({:.1f}/s), {} re-weaves, pacing {}, gates {}", Colors::YELLOW, label, R.woven, ms, R.woven * 1000.0 / ms,
+                  R.reweaves, monitorField(SR_MON, "srPacing"), monitorField(SR_MON, "srGates"));
+        return R;
+    };
+
+    OK(getFromSocket(std::format(
+        "/eval hl.config({{ misc = {{ vrr = 1 }}, stereo_sr = {{ helper = '{}', lens_on_delay_ms = 100, lens_off_delay_ms = 800, vrr_in_3d = true, vrr_min_hz = 30 }} }})", FAKE)));
+    CScopeGuard guard = {[&]() {
+        Tests::killAllWindows();
+        getFromSocket(std::format("/output remove {}", SR_MON));
+        for (int i = 0; i < 50 && listed(SR_MON); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        getFromSocket(std::format("/output remove {}", MIRROR_MON));
+        for (int i = 0; i < 50 && listed(MIRROR_MON); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        getFromSocket("/dismissnotify");
+        getFromSocket("/eval hl.config({ misc = { vrr = 0 }, stereo_sr = { helper = '', lens_on_delay_ms = 250, lens_off_delay_ms = 1500, vrr_in_3d = true, vrr_min_hz = 60 } })");
+    }};
+
+    getFromSocket(std::format("/output remove {}", SR_MON));
+    waitForMonitorPresent(SR_MON, false);
+    OK(declareMonitor(SR_MON, CONTROL_MODE, "sr"));
+    OK(getFromSocket(std::format("/output create headless {}", SR_MON)));
+    ASSERT(waitForMonitorPresent(SR_MON, true), true);
+    ASSERT(srWait("srHelper", "ready"), true);
+    getFromSocket("/dismissnotify"); // a toast damages the monitor every frame: nothing would re-weave under it
+
+    OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
+    OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
+    const int     WINDOWS_BEFORE = Tests::windowCount();
+    SWindowClient client;
+    ASSERT(client.waitForWindow(WINDOWS_BEFORE), true);
+    Tests::sync();
+    ASSERT(srWait("srWeaving", "true"), true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    // VRR in 3D: the VRR gate stays off, the weave is paced for VRR at the configured minimum
+    EXPECT(monitorField(SR_MON, "srGates"), std::string("cursor+scanout"));
+    EXPECT(monitorField(SR_MON, "srPacing"), std::string("vrr"));
+    EXPECT(monitorField(SR_MON, "srVrrMinHz"), std::string("30.00"));
+    const auto IDLE = measure("VRR, vrr_min_hz 30, still scene", 2000);
+    // ~30/s plus the headless output's own vblank wait per scheduled frame; well below its 60 Hz
+    EXPECT(IDLE.woven >= 30 && IDLE.woven <= 90, true);
+    EXPECT(IDLE.reweaves * 10 >= IDLE.woven * 8, true);
+    EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
+
+    // vrr_min_hz is capped at the mode's refresh
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { vrr_min_hz = 500 } })"));
+    EXPECT(srWait("srVrrMinHz", "60.00", 3), true);
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { vrr_min_hz = 30 } })"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // damage presents at once: moving the cursor raises the frame rate above the re-weave rate
+    {
+        const auto X0 = num("x"), Y0 = num("y");
+        const auto W0 = num("srFramesWoven");
+        const auto T0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 60; ++i) {
+            OK(getFromSocket(std::format("/dispatch hl.dsp.cursor.move({{ x = {}, y = {} }})", X0 + 100 + (i * 10), Y0 + 300)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+        const auto   MS   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - T0).count();
+        const auto   W1   = num("srFramesWoven");
+        const double RATE = (W1 - W0) * 1000.0 / MS;
+        NLog::log("{}stereo:sr pacing [VRR, cursor moving]: {} woven frames in {:.0f} ms ({:.1f}/s)", Colors::YELLOW, W1 - W0, MS, RATE);
+        EXPECT(RATE > IDLE.woven / 2.0 * 1.3, true);
+    }
+
+    // the fallback: VRR held off in 3D, every vblank
+    OK(getFromSocket("/eval hl.config({ stereo_sr = { vrr_in_3d = false } })"));
+    EXPECT(srWait("srGates", "cursor+scanout+vrr", 3), true);
+    EXPECT(monitorField(SR_MON, "srPacing"), std::string("vblank"));
+    const auto FIXED = measure("vrr_in_3d = false, still scene", 2000);
+    EXPECT(FIXED.woven >= 100, true);
+
+    // VRR off for the monitor: the same fixed path, whatever vrr_in_3d says
+    OK(getFromSocket("/eval hl.config({ misc = { vrr = 0 }, stereo_sr = { vrr_in_3d = true } })"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT(monitorField(SR_MON, "srGates"), std::string("cursor+scanout+vrr"));
+    EXPECT(monitorField(SR_MON, "srPacing"), std::string("vblank"));
+    const auto OFF = measure("misc:vrr = 0, still scene", 2000);
+    EXPECT(OFF.woven >= 100, true);
+
+    // back to VRR in 3D
+    OK(getFromSocket("/eval hl.config({ misc = { vrr = 1 } })"));
+    EXPECT(srWait("srGates", "cursor+scanout", 3), true);
+    EXPECT(srWait("srPacing", "vrr", 3), true);
+
+    // a capture or a mirror needs the copy buffer every frame (§13.6): the paced frames then
+    // composite instead of re-weaving, at the same minimum rate. The mirror stays to the end (the
+    // guard removes the mirrored monitor first, which turns the mirror back into a monitor that
+    // `output remove` can name)
+    OK(getFromSocket(std::format("/eval hl.monitor({{ output = '{}', mode = '{}', position = 'auto-right', scale = '1', mirror = '{}' }})", MIRROR_MON, CONTROL_MODE, SR_MON)));
+    OK(getFromSocket(std::format("/output create headless {}", MIRROR_MON)));
+    {
+        bool settled = false;
+        for (int i = 0; i < 30 && !settled; ++i) {
+            const auto R0 = num("srReweaves");
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            settled = num("srReweaves") == R0;
+        }
+        EXPECT(settled, true);
+        const auto MIRRORED = measure("VRR, mirrored: a copy buffer every frame", 2000);
+        EXPECT(MIRRORED.reweaves, 0);
+        EXPECT(MIRRORED.woven >= 30 && MIRRORED.woven <= 90, true);
+        EXPECT(monitorField(SR_MON, "srPacing"), std::string("vrr"));
+        EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
+    }
+
+    // leave 3D: cursor and scanout come back after the off delay, and with no VRR gate there is no
+    // 10 s hold left behind
+    Tests::killAllWindows();
+    Tests::waitUntilWindowsN(0);
+    EXPECT(srWait("srWeaving", "false", 4), true);
+    EXPECT(srWait("srGates", "none", 4), true);
+    EXPECT(monitorField(SR_MON, "srLosses"), std::string("0"));
+}
+
 // stereoSrMissingHelperNotifiesOnce — a `stereo:sr` rule whose helper cannot be started: the
 // output is a plain 2D monitor, the controller keeps retrying with backoff, and the user gets ONE
 // desktop notification for it, not one per retry (docs/openxr/13-stereo-sr.md §7 as built).
