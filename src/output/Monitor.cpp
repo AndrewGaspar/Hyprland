@@ -2,6 +2,7 @@
 #include "../desktop/view/window/WindowEffectsController.hpp"
 #include "../desktop/view/window/WindowPresentation.hpp"
 #include "StereoPacking.hpp"
+#include "../render/StereoContent.hpp"
 #include "srweave/WeaveController.hpp"
 #include "../helpers/MiscFunctions.hpp"
 #include "../macros.hpp"
@@ -1808,6 +1809,22 @@ bool CMonitor::isStereo() const {
     return m_stereoMode != Config::STEREO_OFF;
 }
 
+bool CMonitor::stereoHoldsSoftwareCursor() const {
+    if (!Monitor::Stereo::weavesOffscreen(m_stereoMode))
+        return isStereo();
+    return m_srWeave && m_srWeave->gates().softwareCursor;
+}
+
+bool CMonitor::stereoBlocksScanout() const {
+    if (!Monitor::Stereo::weavesOffscreen(m_stereoMode))
+        return isStereo();
+    return m_srWeave && m_srWeave->gates().noScanout;
+}
+
+bool CMonitor::stereoBlocksVRR() const {
+    return Monitor::Stereo::weavesOffscreen(m_stereoMode) && m_srWeave && m_srWeave->gates().noVRR;
+}
+
 // The pane geometry itself lives in StereoPacking.hpp as pure functions, so the gtests
 // (tests/output/StereoPacking.cpp) exercise the very expressions these accessors run.
 Vector2D CMonitor::stereoPackDivisor() const {
@@ -2023,14 +2040,18 @@ void CMonitor::updateSrWeave() {
         m_srWeave = makeUnique<SrWeave::CWeaveController>(m_self.lock());
     else
         m_srWeave.reset();
+
+    // the gates came or went with the controller
+    updateStereoCursorLock();
 }
 
 void CMonitor::updateStereoCursorLock() {
     // research/24 §3.7: a hardware cursor plane places ONE cursor in the packed scanout buffer —
     // visible to a single eye. Force per-monitor software cursors while stereo is active, with the
     // same refcounted lock mirroring uses (Monitor.cpp setMirror). The lock transitions exactly on
-    // the stereo edge, so ordinary monitors never touch the cursor backend.
-    const bool WANT = isStereo() && m_enabled;
+    // the stereo edge, so ordinary monitors never touch the cursor backend. stereo:sr holds it only
+    // while its weave controller's gates do (CWeaveController::updateGates calls back here).
+    const bool WANT = stereoHoldsSoftwareCursor() && m_enabled;
     if (WANT == m_stereoSWCursorLocked)
         return;
 
@@ -2083,8 +2104,9 @@ uint32_t CMonitor::isSolitaryBlocked(bool full) {
     }
 
     // stereo pack: never take the single-surface shortcut on a packed output (research/24 §3.4
-    // item 8) — it also keeps tearing and direct scanout off via the missing candidate.
-    if (isStereo()) {
+    // item 8) — it also keeps tearing and direct scanout off via the missing candidate. stereo:sr:
+    // only while its panes are composited for the weave (stereoBlocksScanout).
+    if (stereoBlocksScanout()) {
         reasons |= SC_STEREO;
         if (!full)
             return reasons;
@@ -2329,8 +2351,8 @@ uint16_t CMonitor::isDSBlocked(bool full) {
     // stereo pack: the scanout frame is assembled from two pane blits — no client buffer can ever
     // be it. The bufferSize != m_pixelSize check below already fails safe (a client on the
     // pane-sized logical monitor commits pane-sized buffers), but be explicit and cheap
-    // (research/24 §3.4 item 7).
-    if (isStereo()) {
+    // (research/24 §3.4 item 7). stereo:sr: only while weaving or about to (stereoBlocksScanout).
+    if (stereoBlocksScanout()) {
         reasons |= DS_BLOCK_STEREO;
         if (!full)
             return reasons;
@@ -2352,6 +2374,14 @@ uint16_t CMonitor::isDSBlocked(bool full) {
     if (!PCANDIDATE) {
         reasons |= DS_BLOCK_CANDIDATE;
         return reasons;
+    }
+
+    // stereo:sr in 2D (no helper that can weave): a stereo-declared window is composited as its
+    // left eye (the per-eye crop), which its raw side-by-side buffer is not
+    if (Monitor::Stereo::weavesOffscreen(m_stereoMode) && Render::Stereo::viewCount(PCANDIDATE->stereoLayout()) >= 2) {
+        reasons |= DS_BLOCK_STEREO;
+        if (!full)
+            return reasons;
     }
 
     if (PCANDIDATE->effects().blocksDirectScanout()) {
@@ -2600,7 +2630,7 @@ bool CMonitor::shouldUseSoftwareCursors() {
 
     // stereo: a hardware cursor plane is monocular on a packed output (research/24 §3.7). The
     // refcounted per-monitor lock (updateStereoCursorLock) is the mechanism; this is the belt.
-    if (isStereo())
+    if (stereoHoldsSoftwareCursor())
         return true;
 
     if (m_tearingState.activelyTearing)

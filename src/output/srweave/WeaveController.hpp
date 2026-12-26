@@ -44,11 +44,15 @@ namespace SrWeave {
 
         // --- the frame (renderMonitor → CHyprOpenGLImpl::end) ---
 
-        // `want3D`: stereo content is visible on this output and it may show it (DPMS on, session
-        // unlocked). `sceneChanged`: the output has damage this frame. Returns what this frame
-        // does: 2D, composite both panes and weave them, or (nothing changed) re-weave the last
-        // packed input for the eyes' new position without compositing anything.
-        eWeaveFrame beginFrame(bool want3D, bool sceneChanged);
+        // Before tearing and direct scanout. `want3D`: stereo content is visible on this output and
+        // it may show it (DPMS on, session unlocked). Returns whether this frame weaves (the lens
+        // hysteresis), and applies the self-gates that follow (updateGates).
+        bool beginFrame(bool want3D);
+        // After beginFrame, once the frame is begun and before its damage is shaped. `sceneChanged`:
+        // the output has damage this frame. Returns what the frame does: 2D, composite both panes
+        // and weave them, or (nothing changed) re-weave the last packed input for the eyes' new
+        // position without compositing anything.
+        eWeaveFrame frameKind(bool sceneChanged);
         // the first 2D frame after weaving (or after a loss while weaving): repaint in full
         bool stoppedWeaving() const;
 
@@ -83,8 +87,18 @@ namespace SrWeave {
         void framePresented(const SPresent& presented);
         // weaving, or a debounce running: keep frames coming every vblank
         bool wantsContinuousFrames() const;
-        // the frame being rendered re-weaves (beginFrame's answer)
+        // the frame being rendered re-weaves (frameKind's answer)
         bool frameReweaves() const;
+
+        // --- the self-gates (docs/openxr/13-stereo-sr.md §5.4) ---
+        // what the monitor gives up right now (software cursor, no direct scanout or tearing, no
+        // VRR). Changes only through updateGates(), so every reader sees the same set between two
+        // evaluations.
+        const SGateSet& gates() const;
+        // re-evaluate the gates and apply an edge to the monitor: the cursor lock and the solitary
+        // candidate at once (safe before a frame is begun; renderMonitor calls beginFrame there),
+        // VRR from the event loop (ensureVRR commits). Arms a timer for a hold that runs out.
+        void updateGates();
 
         // --- introspection (hyprctl monitors) ---
         std::string describe(bool json) const;
@@ -138,6 +152,9 @@ namespace SrWeave {
         int64_t                        nowMs() const;
         std::string                    tag() const;
 
+        // gates
+        void                           queueGateUpdate();
+
         PHLMONITORREF                  m_monitor;
         CWeaveState                    m_state;
 
@@ -150,6 +167,8 @@ namespace SrWeave {
         wl_event_source*               m_pidfdSource  = nullptr;
         std::string                    m_stderrPartial;
         SP<CEventLoopTimer>            m_spawnTimer;
+        SP<CEventLoopTimer>            m_gateTimer;
+        SGateSet                       m_gates;
         CHyprSignalListener            m_dpmsListener;
         CHyprSignalListener            m_presentedListener;
         int64_t                        m_lastPresentNs = 0;    // CLOCK_MONOTONIC, the output's last vblank

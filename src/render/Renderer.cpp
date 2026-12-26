@@ -2713,6 +2713,20 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
     if UNLIKELY (pMonitor->isStereo() && *PDEPTHSCALE > 0 && pMonitor->depthIsAnimating())
         pMonitor->m_forceFullFrames = std::max(pMonitor->m_forceFullFrames, 2);
 
+    // stereo:sr (docs/openxr/13-stereo-sr.md §§5–6): the weave decision comes BEFORE tearing and
+    // direct scanout. The controller's self-gates follow it (CWeaveController::updateGates): from
+    // the first frame that wants 3D the output drops scanout, the solitary candidate and the
+    // hardware cursor, so the frame that weaves is always a composite; in 2D, and once the lens is
+    // withdrawn, they are released and the output is a plain monitor (fullscreen games scan out).
+    // The lens hysteresis lives in the controller. (frameKind, after beginRender, refines a weaving
+    // frame into a full one or a re-weave.)
+    bool srContent = false;
+    if UNLIKELY (pMonitor->m_srWeave) {
+        srContent         = stereoContentActive(pMonitor);
+        const bool WANT3D = srContent && pMonitor->m_dpmsStatus && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
+        pMonitor->m_srWeave->beginFrame(WANT3D);
+    }
+
     // tearing and DS first
     bool       shouldTear              = pMonitor->updateTearing();
     const bool canAttemptDirectScanout = pMonitor->canAttemptDirectScanoutFast();
@@ -2793,14 +2807,13 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
             abortRender();
     });
 
-    // stereo:sr decides here, ahead of the damage it shapes. The second composite is only worth
-    // drawing on a frame that will be woven, and the controller owns the lens hysteresis that
-    // decides that; a frame that is not woven is exactly a stereo:off frame.
-    const bool STEREOCONTENT = stereoContentActive(pMonitor);
+    // stereo:sr: whether this frame weaves was decided above, before direct scanout; what a weaving
+    // frame does is decided here, ahead of the damage it shapes. A frame that is not woven is
+    // exactly a stereo:off frame.
+    const bool STEREOCONTENT = pMonitor->m_srWeave ? srContent : stereoContentActive(pMonitor);
     auto       srFrame       = SrWeave::WEAVE_FRAME_NONE;
     if UNLIKELY (pMonitor->m_srWeave) {
-        const bool WANT3D = STEREOCONTENT && pMonitor->m_dpmsStatus && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
-        srFrame           = pMonitor->m_srWeave->beginFrame(WANT3D, SRSCENECHANGED);
+        srFrame = pMonitor->m_srWeave->frameKind(SRSCENECHANGED);
 
         // a weaving frame packs WHOLE panes, so whatever it composites, it composites in full
         // (the work buffer holds nothing from the frame before); a re-weave composites nothing.

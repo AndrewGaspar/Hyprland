@@ -357,6 +357,17 @@ namespace Monitor {
         // per-PANE, and the input to every mode comparison the pack makes.
         Vector2D     stereoRequestedMode(const Config::CMonitorRule& rule) const;
 
+        // the stereo self-gates (research/24 §3.4 items 7–8, §3.7; docs/openxr/13-stereo-sr.md §5.4).
+        // A packed stereo:sbs output holds them for the life of the rule; a stereo:sr output only
+        // while its weave controller says so (weaving, about to, or just done) — in 2D it is a plain
+        // monitor. VRR is the stereo:sr gate only: stereo:sbs never touched it.
+        bool stereoHoldsSoftwareCursor() const;
+        bool stereoBlocksScanout() const; // direct scanout and the solitary fast path (and with it tearing)
+        bool stereoBlocksVRR() const;
+        // take or drop the per-monitor software-cursor lock to match stereoHoldsSoftwareCursor();
+        // the rule-apply paths and the stereo:sr weave controller's gate edges call it
+        void updateStereoCursorLock();
+
         // the stereo per-eye producer (research/24 §5.3 WP S1 + §6 WP D2)
         //
         // m_stereoComposites is how many composites the last frame cost — 1 is §6.4.1's fast path
@@ -475,7 +486,6 @@ namespace Monitor {
         // panes AND be the mode `requestedMode` asked for) + the per-monitor software-cursor lock
         // (a hardware cursor plane would be visible to one eye only)
         void                sanitizeStereoMode(const Vector2D& requestedMode);
-        void                updateStereoCursorLock();
         void                updateSrWeave();
         bool                m_stereoSWCursorLocked = false;
 

@@ -102,6 +102,16 @@ namespace {
         return fieldIn(monitorObject(name), key);
     }
 
+    // the whole line of a field, for the array-valued ones (fieldIn stops at the first comma)
+    std::string monitorLine(const std::string& name, const std::string& key) {
+        const auto OBJ    = monitorObject(name);
+        const auto KEYPOS = OBJ.find("\"" + key + "\":");
+        if (KEYPOS == std::string::npos)
+            return "";
+        const auto EOL = OBJ.find('\n', KEYPOS);
+        return OBJ.substr(KEYPOS, EOL == std::string::npos ? std::string::npos : EOL - KEYPOS);
+    }
+
     int monitorCount() {
         return Tests::countOccurrences(getFromSocket("j/monitors"), "\"description\":");
     }
@@ -1811,8 +1821,11 @@ TEST_CASE(stereoTagDispatch) {
 // runtime, no GPU work (its "woven" output is whatever the buffer held, so nothing here looks at
 // pixels). What it pins: the rule spawns exactly one helper; the output keeps mono geometry; stereo
 // content switches weaving and the lens request on; a helper that dies takes the output back to 2D
-// and is respawned at once, a second loss in a row backs off; content leaving switches the lens off
-// only after the off delay; removing the output ends the helper.
+// and is respawned at once, a second loss in a row backs off;
+// content leaving switches the lens off only after the off delay; removing the output ends the
+// helper. And the self-gates (§5.4): in 2D the output is a plain monitor (no stereo block on the
+// solitary path or direct scanout, no software-cursor lock); from the first frame that wants 3D
+// they hold; after the lens is withdrawn the cursor and scanout come back, VRR after its hold.
 TEST_CASE(stereoSrFakeHelperLifecycle) {
     constexpr const char* SR_MON = "HYPRTEST-SR";
     const std::string     FAKE   = binaryDir + "/../tools/hypxr-srweave/hypxr-srweave-fake";
@@ -1868,6 +1881,17 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     EXPECT(monitorField(SR_MON, "srWeaving"), std::string("false"));
     EXPECT(monitorField(SR_MON, "srLensRequested"), std::string("false"));
 
+    // 2D: exactly a plain monitor
+    const auto plainMonitor = [&]() {
+        return monitorField(SR_MON, "srGates") == "none" && !monitorLine(SR_MON, "solitaryBlockedBy").contains("STEREO") &&
+            !monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO");
+    };
+    const auto gatedMonitor = [&]() {
+        return monitorField(SR_MON, "srGates") == "cursor,scanout,vrr" && monitorLine(SR_MON, "solitaryBlockedBy").contains("STEREO") &&
+            monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO");
+    };
+    EXPECT(plainMonitor(), true);
+
     OK(getFromSocket("/eval hl.window_rule({ match = { xwayland = false }, stereo = 'sbs always' })"));
     OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ monitor = '{}' }})", SR_MON)));
     const int     WINDOWS_BEFORE = Tests::windowCount();
@@ -1880,6 +1904,8 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     // the fake honours --allow-lens, which only the compositor passes
     ASSERT(srWait("srLens", "on"), true);
     EXPECT(monitorField(SR_MON, "width"), std::string("1920"));
+    // weaving: no solitary path, no direct scanout, the software cursor
+    EXPECT(gatedMonitor(), true);
 
     // a crash: 2D, and (first loss) an immediate respawn that weaves again
     ASSERT(killFake(PID1), true);
@@ -1912,6 +1938,13 @@ TEST_CASE(stereoSrFakeHelperLifecycle) {
     EXPECT(HELD >= 600, true);
     ASSERT(srWait("srLens", "off"), true);
     EXPECT(monitorField(SR_MON, "srWeaving"), std::string("false"));
+
+    // the lens withdrawn: cursor and scanout are back at once, VRR after its 10 s hold
+    ASSERT(srWait("srGates", "vrr", 3), true);
+    EXPECT(monitorLine(SR_MON, "solitaryBlockedBy").contains("STEREO"), false);
+    EXPECT(monitorLine(SR_MON, "directScanoutBlockedBy").contains("STEREO"), false);
+    ASSERT(srWait("srGates", "none", 12), true);
+    EXPECT(plainMonitor(), true);
 
     // the output goes: so does its helper
     getFromSocket(std::format("/output remove {}", SR_MON));
