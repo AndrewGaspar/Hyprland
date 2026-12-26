@@ -274,8 +274,9 @@ panes. The monitor is fully damaged every vblank while weaving, so there is no "
 input without re-compositing" shortcut yet; it is the cheapest of the §11 item 4 levers. The present
 step is `renderTexturePrimitive` of the woven dma-buf over the whole output, inside the normal
 `end()`, after waiting on the helper's release fence. The controller only presents an output slot
-whose fence has signalled (it polls it), so nothing blocks. Screencopy of a weaving monitor therefore
-sees the **woven** image, not pane 0: the capture-is-one-eye rule below does not hold in v1 (§13.5).
+whose fence has signalled (it polls it), so nothing blocks. Captures never read the scanout: every
+monitor capture and mirror reads the monitor's mirror buffer, which a weaving frame fills with the
+left eye by default (§13.6).
 
 Two implementation stages, both non-blocking:
 
@@ -301,7 +302,8 @@ is told present origin (0,0) once (`srWeaverSetPresentOrigin`, device pixels, pa
 logical scale 1.5 never reaches the helper). CTM / gamma control / color management on the output
 are bypassed or refused while weaving (logged once). Screencopy of the monitor while weaving returns
 **pane 0** (the left view: a correct mono image of the desktop), never the woven buffer — the existing
-"capture is one eye" rule.
+"capture is one eye" rule. *As built:* yes, by default; `stereo_sr:capture` can also hand out both
+eyes side by side or the woven image (§13.6).
 
 ### 5.4 Cursor, VRR, tearing, direct scanout
 
@@ -420,6 +422,10 @@ Kill discipline: only the tracked child pid (verified through the pidfd), never 
   the next restart.
 - **Stall.** 1 s without `WEAVE_DONE` counts as a loss (SIGTERM, then SIGKILL 2 s later); there is
   no separate bypass-then-crash stage.
+- **Import fails.** The rings are rebuilt once as LINEAR. Aquamarine allocates LINEAR only for a
+  buffer marked both `multigpu` and `scanout` (it then leaves `GBM_BO_USE_SCANOUT` off). The first
+  version set `multigpu` alone, so its retry allocated the same tiled buffers again; fixed with the
+  capture work (§13.6), whose test depends on the retry.
 - **Display gone while READY** (helper reports not READY). The output goes 2D; the helper and its
   rings stay.
 - **DPMS off.** A dark output renders no frames, so the debounce cannot run. The controller listens
@@ -440,9 +446,9 @@ hl.monitor({ output = "DP-4", mode = "3840x2160@60", position = "2560x0", scale 
 New options, section `stereo_sr` (`MS<…>("stereo_sr:…")` in `ConfigValues.cpp`, read on the main
 thread into atomics — no string reads on a hot path):
 
-*As built (Phase C)*: four options. The delays are read every frame and apply live. `view_scale`
-applies when the rings are next built (helper restart, or the monitor disabled and re-enabled), and
-`helper` at the next spawn.
+*As built (Phase C)*: five options. The delays and `capture` are read every frame and apply live.
+`view_scale` applies when the rings are next built (helper restart, or the monitor disabled and
+re-enabled), and `helper` at the next spawn.
 
 | option | type | default | meaning |
 |---|---|---|---|
@@ -450,6 +456,7 @@ applies when the rings are next built (helper restart, or the monitor disabled a
 | `lens_on_delay_ms` | int | 250 (0–10000) | hysteresis, §6 |
 | `lens_off_delay_ms` | int | 1500 (0–60000) | hysteresis, §6 |
 | `view_scale` | float | 0.0 (0–1) | per-eye view size as a fraction of the panel; 0 = the runtime's recommendation (§2.1) |
+| `capture` | `2d` \| `sbs` \| `woven` | `2d` | what screenshots, screen sharing and mirrors of the panel get while it weaves (§13.6) |
 
 Designed, not built yet: `contrast` (`srWeaverSetContrast`), `phase_adjust`
 (`srWeaverSetPhaseCenterAdjust`, 0.5 swaps the eyes), `notify`.
@@ -635,6 +642,7 @@ Self-test results (300 frames each, 60 Hz pacing, one frame in flight, simulated
 | helper install path compiled in (`HYPXR_SRWEAVE_INSTALL_PATH`) | root `CMakeLists.txt` |
 | helper: withdraw the lens first thing, `lens preference check` after 2 s, die with the parent | `tools/hypxr-srweave/Helper.cpp`, `main.cpp` |
 | fake helper (protocol only, no SR, no GPU) + hyprtester case | `tools/hypxr-srweave/fake/`, `hyprtester/src/tests/main/stereo.cpp` (`stereoSrFakeHelperLifecycle`) |
+| captures of a weaving monitor (§13.6): `stereo_sr:capture`, the mirror copy of a two-eye frame | `render/OpenGL.cpp` (`saveStereoSrMirror`), `output/srweave/WeaveState.{hpp,cpp}` (`captureModeFor`), the fake's `pattern` mode, `stereoSrCaptureIsNotWoven` |
 
 One frame on a `stereo:sr` monitor:
 1. `renderMonitor` asks `CWeaveState::beginFrame(want3D, canWeave)`. want3D is stereo content
@@ -706,6 +714,22 @@ One frame on a `stereo:sr` monitor:
 
   No regression is attributable to this branch. The container suite on the 0.57.2 image has its own
   baseline problems, worth a separate look.
+- **Captures (§13.6), 2026-12-25, branch `sr-capture`:** gtests 1954/1954 (new: SrWeaveCapture, 2).
+  In the container (`HYPXR_CTR_SUFFIX=-srcap scripts/xr-container.sh test --full --build --gpu amd
+  stereo…`), all 17 `stereo*` cases pass, including the new `stereoSrCaptureIsNotWoven`. Its probes
+  over wlr-screencopy, with the fake in `pattern` mode and a window painted red/green over
+  blue/yellow (left/right halves):
+  - 2D reference: the left eye, red/red over blue/blue, flat;
+  - weaving, `capture = "woven"`: the fake's magenta/green columns, which shows the woven image
+    really was on screen;
+  - weaving, `2d`: red/red over blue/blue again, flat, 1920x1080;
+  - weaving, `sbs`: red in the left half, green (the right eye) in the right half;
+  - a 2D frame straight after a woven capture: the reference again, no stripes.
+
+  The same probe on the base commit, with only the fake's pattern mode and the LINEAR-retry fix
+  added, captured green/green over yellow/yellow while weaving: the right eye, with no stripes. That
+  is the finding of §13.6 (the capture was never the woven image). The `pattern` mode also found
+  the dead LINEAR retry (§7 as built).
 - **Not testable headless:** anything the LeiaSR runtime does. That covers the weave image, real
   lens switching, whether a SIGKILLed helper's lens vote is dropped, tracking, and the cost at
   60/165 Hz. All of it is §13.4.
@@ -765,6 +789,24 @@ Lens release on a helper crash (the one thing only the live panel can show):
       lens goes off;
     - relog: no helper left over (`pgrep -a hypxr-srweave` lists only the new one).
 
+Captures while 3D is on (§13.6; keep the stereo content on DP-4 and the lens on throughout):
+12. Screenshot the panel: `grim -o DP-4 ~/sr-2d.png` (or Omarchy's screenshot of that output).
+    Expected: an ordinary 2D image of the desktop at 3840x2160, the stereo window as its **left eye**
+    only. No fine stripes or moiré anywhere. Also try a region (`grim -g "$(slurp)"`) that covers the
+    window.
+13. Screen-share the panel: share DP-4 from a browser (for example a Meet/Jitsi test call, or
+    `https://webrtc.github.io/samples/src/content/getusermedia/getdisplaymedia/`) through XDPH, and
+    look at the preview. Expected: the same 2D image, live. Then close the stereo window while
+    sharing. After the 1.5 s off delay the panel goes 2D, and the shared image must not jump (it
+    was the left eye all along) or keep any stripes.
+14. `hl.config({ stereo_sr = { capture = "sbs" } })`, then repeat step 12. Expected: the same size
+    image with the left eye in the left half and the right eye in the right half, both squeezed
+    horizontally (half-SBS). A 3D player in hSBS mode should play a recording of it in depth.
+15. `capture = "woven"`, then repeat step 12. Expected: the lenticular stripes, as the panel scans
+    them out (only useful for debugging the weave). Put `capture` back to `"2d"` afterwards.
+16. Color picker: `hyprpicker` on DP-4 shows its frozen 2D screenshot over the panel and picks from
+    it. It covers the stereo window, so the lens goes off after the off delay; that is expected.
+
 ### 13.5 Known limitations (v1)
 
 - **The second composite is paid on every weaving frame**, even an undamaged one. A weaving monitor
@@ -772,8 +814,9 @@ Lens release on a helper crash (the one thing only the live panel can show):
   first to take is re-weaving the last input.
 - **The `stereo:sbs` self-gates hold for the whole life of the rule:** software cursor, no direct
   scanout, no tearing, even in 2D. VRR is off for the life of the rule as well.
-- **Screencopy and screen sharing of a weaving SR monitor capture the woven image**, not one eye.
-  2D frames capture normally.
+- **Captures of a weaving SR monitor are one eye by default** (the left), not the 3D picture. Set
+  `stereo_sr:capture = "sbs"` to record both eyes as half side-by-side (§13.6). Window captures
+  always show the window's left eye.
 - **Only the native mode, unrotated, can weave.** Any other mode stays 2D with one warning, and a
   rotated output drops to `stereo off`.
 - **Depth tiers never render on an SR monitor.** The lens is for stereo content, and a depth
@@ -781,6 +824,75 @@ Lens release on a helper crash (the one thing only the live panel can show):
 - **One SR panel:** no connector check, and two `stereo:sr` rules are untested.
 - **No desktop notification on helper failure:** log only. No `contrast`/`phase_adjust` options yet.
 - **A SIGKILLed helper relies on the SR service** to drop its lens vote (§13.4 step 10).
+
+### 13.6 Captures of a weaving monitor (`stereo_sr:capture`)
+
+**The pictures a weaving frame has.** A frame that weaves composites the desktop twice, at the
+monitor's full pixel size (the renderer has no per-pane scale):
+1. **pane 0**, the left eye, kept in `stereoPaneFBs[0]`. Everything 2D is identical in both eyes, so
+   this is the full-resolution 2D desktop. Stereo windows show their left half, through the per-window
+   crop. It is also exactly what a *2D* frame of the same monitor shows: a render outside the pane loop
+   crops stereo windows to eye 0.
+2. **pane 1**, the right eye, the composite still in `currentFB` when `end()` runs. This is the
+   "second composite" of §13.5.
+3. **the weave input**, both panes scaled side by side into `2·PW x PH` (3840x1080 by default). It is
+   a GBM dma-buf the compositor renders into but never samples.
+4. **the woven output slot** from the helper, panel-sized, blitted into the scanout.
+
+So a full-resolution 2D composite already exists on every weaving frame: pane 0. Capturing it costs
+nothing extra. That is the first choice in the preference order, and the default.
+
+**What captures read.** No capture path reads the scanout. Every monitor and region capture goes
+through `CScreenshareFrame::renderMonitor`, which draws the monitor's **mirror buffer**
+(`CMonitorResources::mirrorFB`, monitor pixel size and format). That covers wlr-screencopy (grim,
+grim + slurp, hyprpicker), ext-image-copy-capture output sources, and XDPH screen sharing through
+either. `mirror` rules of other monitors (`renderMirrored`) read the same buffer. `end()` fills it
+(`saveBufferForMirror`) only while something needs it (`needsACopyFB`: a capture session or a
+mirror). Window captures (hyprland-toplevel-export, ext-image-copy-capture toplevel sources) and
+workspace captures render the window or workspace again. They never touch the mirror or the
+scanout, and the stereo crop gives them the window's left eye. The hyprshare plugin only redirects
+which window or monitor is shared; it reads no pixels.
+
+**Before this change.** The mirror copy of a weaving frame came from `currentFB`, which is **pane
+1, the right eye**. It was not the woven image, as §5.3 and §13.5 used to say: the scanout is never
+read. A recording therefore switched eyes when the lens switched (the content jumped by its
+disparity), and nothing could capture 3D. Container check on the base commit 3447e797d: a weaving
+frame's capture was the right eye (§13.3).
+
+**As built.** A frame that composited both eyes (`weavesOffscreen` and `stereoPaneFBs` not empty)
+skips the stock copy. The SR branch of `end()` calls `CHyprOpenGLImpl::saveStereoSrMirror` before
+the present blit, so the helper's acquire fence also covers its read of the woven slot.
+`stereo_sr:capture` picks the picture; `SrWeave::captureModeFor` is gtested:
+
+| value | the capture | cost while capturing |
+|---|---|---|
+| `2d` (default) | pane 0: the left eye, the same picture 2D frames give, so a recording does not jump at lens switches | one copy, damage-tracked as the stock copy is (none extra) |
+| `sbs` | half side-by-side at the monitor's size: pane 0 squeezed into the left half, pane 1 into the right half. This is the format SBS players and 3D TVs take | two scaled copies of the whole frame |
+| `woven` | the woven image exactly as presented. Pane 0 when the helper has not finished one yet, which is also what the screen shows then | one copy of the whole frame |
+
+Nothing is rendered when nobody captures, and 2D frames are untouched (the stock copy).
+
+- **Size, format, transform:** the mirror buffer stays at the monitor's pixel size and format, and
+  SR outputs are always unrotated. So the buffer constraints a client negotiated before the lens
+  switched stay valid in every mode; `sbs` is half-SBS, not a 2W-wide buffer.
+- **Damage:** `2d` copies the frame's damage (the union over both panes, as the pack does). `sbs`
+  and `woven` copy the whole frame and then mark the mirror for a full refresh
+  (`markMirrorFBStale`). The next frame, typically the first 2D one after the lens goes off,
+  therefore rewrites it whole rather than leaving stripes outside its damage. The damage clients
+  see is already the full frame on every capture (the `ScreenshareFrame` "damage ring" TODO), so
+  screencopy-with-damage clients are unaffected.
+- **Unmodified copy:** if the monitor keeps an unmodified copy (`render:keep_unmodified_copy`, the
+  HDR SDR-mods MRT), `finishStereoPane` leaves it on pane 0 for `stereo:sr`. `2d` captures read it
+  and `sbs` uses it for the left half. This edge is untested: it needs SDR modifications on an HDR
+  output (SR is SDR-only, §1) or `keep_unmodified_copy = 1`.
+- **For the re-weave work (§11 item 4a):** captures hold the most recent composite. A frame that
+  re-weaves without compositing should leave the mirror alone. Under `sbs`/`woven` the full-refresh
+  mark adds full damage to the next frame while such a capture is active, which forces a composite
+  per frame. That is wanted for `woven` (the weave changes every frame) and harmless for `sbs`.
+
+Tests: `stereoSrCaptureIsNotWoven` (§13.3), with the fake helper in `pattern` mode. That mode
+refuses non-LINEAR outputs, so the rings fall back to LINEAR, and paints every output it accepts
+with 1-pixel magenta/green columns, which no 2D picture contains.
 
 ## 14. User guide: glasses-free 3D on the Odyssey 3D
 
@@ -821,6 +933,7 @@ hl.window_rule({ match = { class = "^(mpv)$" }, stereo = "sbs" })
 | `lens_on_delay_ms` | 250 | how long stereo content must be visible before the panel switches to 3D |
 | `lens_off_delay_ms` | 1500 | how long it must be gone before the panel switches back |
 | `view_scale` | 0 | per-eye resolution as a fraction of the panel; 0 = Leia's recommendation (1920x1080 per eye). Try 1 if stereo text looks soft |
+| `capture` | `"2d"` | what screenshots and screen sharing of the monitor show while it is in 3D: `"2d"` the left eye (what a normal screen shows), `"sbs"` both eyes as half side-by-side (to record 3D), `"woven"` the raw lenticular image |
 | `helper` | "" | path to `hypxr-srweave` if it is not installed or next to the Hyprland binary |
 
 **See what it is doing.** `hyprctl monitors` shows an `sr:` line: helper state and PID, whether it
@@ -829,7 +942,8 @@ is weaving, the lens state, and the per-eye size.
 **Known limitations.** See §13.5. In short:
 - 3D costs a second full composite per frame while stereo content is visible;
 - the cursor is always software and direct scanout is off on that monitor;
-- screenshots of the monitor in 3D show the woven image.
+- screenshots and screen sharing of the monitor in 3D show the left eye in 2D (or, with
+  `capture = "sbs"`, both eyes side by side).
 
-The wiki PR documenting `stereo = "sr"` and the `stereo_sr` section is still to be written
+The wiki PR documenting `stereo = "sr"` and the `stereo_sr` section (including `capture`) is still to be written
 (AGENTS.md config rule). It goes with the existing `stereo:sbs` wiki PR.
