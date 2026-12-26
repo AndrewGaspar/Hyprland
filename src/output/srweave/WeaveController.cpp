@@ -455,18 +455,21 @@ bool CWeaveController::buildRings() {
     m_inputChain         = Aquamarine::CSwapchain::create(ALLOCATOR, PRIMARY ? PRIMARY.lock() : BACKEND);
     m_outputChain        = Aquamarine::CSwapchain::create(ALLOCATOR, PRIMARY ? PRIMARY.lock() : BACKEND);
 
+    // The LINEAR retry: aquamarine's GBM allocator honours `multigpu` (allocate LINEAR) only for a
+    // buffer that also asks for `scanout`, and then leaves GBM_BO_USE_SCANOUT off. Without
+    // `scanout` the retry would allocate the same tiled modifiers the helper just refused.
     const bool INOK  = m_inputChain->reconfigure(Aquamarine::SSwapchainOptions{
         .length   = m_inputs.size(),
         .size     = {m_pane.width * 2.0, sc<double>(m_pane.height)},
         .format   = INPUT_FORMAT,
-        .scanout  = false,
+        .scanout  = m_forceLinear,
         .multigpu = m_forceLinear,
     });
     const bool OUTOK = m_outputChain->reconfigure(Aquamarine::SSwapchainOptions{
         .length   = m_outputs.size(),
         .size     = {sc<double>(m_status.panelWidth), sc<double>(m_status.panelHeight)},
         .format   = OUTPUT_FORMAT,
-        .scanout  = false,
+        .scanout  = m_forceLinear,
         .multigpu = m_forceLinear,
     });
     if (!INOK || !OUTOK) {
