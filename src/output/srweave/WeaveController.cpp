@@ -302,7 +302,11 @@ void CWeaveController::spawn() {
     std::vector<std::string> args = {PATH, "--fd", "3", "--render-node", NODE, "--allow-lens"};
     // misc:realtime_scheduling governs the helper's weave thread too. Passed only when it is not the
     // helper's own default (2), so a stereo_sr:helper older than the flag still starts.
-    if (const int RT = Scheduling::mgr()->mode(); RT != 2) {
+    const int CONFIGURED = Scheduling::mgr()->mode();
+    const int RT         = Realtime::helperMode(sc<Realtime::eMode>(CONFIGURED), m_helperLosses);
+    if (RT != CONFIGURED)
+        LOG(Log::WARN, "{}: the weave helper was lost {} times: starting it without realtime scheduling (nice -15)", tag(), m_helperLosses);
+    if (RT != Realtime::MODE_REALTIME) {
         args.emplace_back("--realtime");
         args.emplace_back(std::to_string(RT));
     }
@@ -365,6 +369,7 @@ void CWeaveController::lost(const std::string& reason) {
 
     LOG(Log::WARN, "{}: weave helper (pid {}) lost: {} — showing 2D", tag(), m_pid, reason);
     m_lastLoss = reason;
+    ++m_helperLosses;
 
     m_state.onLost(nowMs());
     terminateHelper(std::move(m_pidfd));

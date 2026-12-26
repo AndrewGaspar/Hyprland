@@ -197,6 +197,7 @@ namespace SrWeave {
         uint32_t                       m_seq           = 0;
         bool                           m_reportedSpawn = false;
         std::string                    m_lastLoss;
+        int                            m_helperLosses = 0; // in this controller's lifetime, never reset (Realtime::helperMode)
 
         Proto::SStatus                 m_status;
 
